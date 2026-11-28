@@ -159,6 +159,12 @@ class ReportManagerTest(unittest.TestCase):
              "host": "srv.lan", "share": "Reports"}]})
         self.assertEqual(cfg["envs"][0]["root"], "\\\\srv.lan\\Reports")
         self.assertEqual(cfg["envs"][0]["code"], "PROD")
+        env = [{"code": "DEV", "title": "D"}]
+        with self.assertRaises(rm.AppError):
+            rm.validate_config({"envs": env, "repo_url": "javascript:x"})
+        cfg = rm.validate_config({"envs": env,
+                                  "repo_url": "http://git.lan/u/r"})
+        self.assertEqual(cfg["repo_url"], "http://git.lan/u/r")
 
     def test_unconfigured_env_is_skipped(self) -> None:
         rm.apply_config({"envs": [{"code": "DEV", "title": "Dev",

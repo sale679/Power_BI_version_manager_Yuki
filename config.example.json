@@ -4,6 +4,7 @@
   "archive_root": "",
   "archive_dir_name": "_archive",
   "archive_keep": 10,
+  "repo_url": "",
   "envs": [
     {
       "code": "DEV",

@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = APP_DIR / "config.json"
@@ -173,8 +173,17 @@ def validate_config(cfg: dict) -> dict:
         "archive_dir_name": str(cfg.get("archive_dir_name") or "").strip()
         or "_archive",
         "archive_keep": keep,
+        "repo_url": _safe_url(cfg.get("repo_url")),
         "envs": envs,
     }
+
+
+def _safe_url(value: Any) -> str:
+    """Repository link: only http(s) URLs are kept."""
+    url = str(value or "").strip()
+    if url and not re.match(r"^https?://", url, re.I):
+        raise AppError("cfg_bad_url", url=url)
+    return url
 
 
 def now_iso() -> str:
@@ -555,6 +564,7 @@ def build_state() -> dict:
             "journal": list(reversed(reg["journal"][-80:])),
             "now": now_iso(),
             "version": __version__,
+            "repo_url": CONFIG.get("repo_url", ""),
         }
 
 

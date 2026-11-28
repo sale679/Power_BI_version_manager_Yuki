@@ -43,10 +43,19 @@ body {
   font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
 }
 button { font: inherit; color: inherit; cursor: pointer; }
-.wrap { max-width: 1500px; margin: 0 auto; padding: 22px 24px 60px; }
+.wrap { max-width: 1500px; margin: 0 auto; padding: 0 24px 60px; }
+
+/* sticky top panel: header + filters */
+.topbar {
+  position: sticky; top: 0; z-index: 10; background: var(--bg);
+  margin: 0 -24px 14px; padding: 18px 24px 4px; transition: box-shadow .15s;
+}
+.topbar.scrolled { box-shadow: 0 8px 20px rgba(10, 12, 20, .10); border-bottom: 1px solid var(--line); }
+.topbar .summary { margin-bottom: 10px; }
 
 /* header */
-header { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; flex-wrap: wrap; }
+header { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
+a.btn { text-decoration: none; color: inherit; }
 .logo {
   width: 42px; height: 42px; border-radius: 12px; flex: none;
   background: linear-gradient(135deg, #8bc34f, #2f9e6e);
@@ -275,6 +284,7 @@ table.codes td:first-child { font-family: Consolas, monospace; white-space: nowr
 </head>
 <body>
 <div class="wrap">
+ <div class="topbar" id="topbar">
   <header>
     <div class="logo">
       <svg class="i" viewBox="0 0 24 24" style="width:22px;height:22px"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
@@ -294,6 +304,9 @@ table.codes td:first-child { font-family: Consolas, monospace; white-space: nowr
     <button class="btn" id="btnArchive" title="Открыть архив прежних копий">
       <svg class="i" viewBox="0 0 24 24"><path d="M3 7h18v13H3zM3 7l2-4h14l2 4M10 12h4"/></svg>Архив
     </button>
+    <a class="btn" id="btnRepo" target="_blank" rel="noopener" style="display:none" title="Репозиторий приложения в Gitea">
+      <svg class="i" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="8" r="2.5"/><path d="M6 8.5v7M18 10.5c0 4-6 3-11 6"/></svg>Gitea
+    </a>
     <button class="btn" id="btnSettings">
       <svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>Настройки
     </button>
@@ -334,6 +347,7 @@ table.codes td:first-child { font-family: Consolas, monospace; white-space: nowr
       <span><i class="dot" style="background:var(--bad)"></i>Ошибка</span>
     </div>
   </div>
+ </div>
 
   <div class="alert" id="hint" style="display:none;margin-bottom:14px">
     Версий пока нет. Начните с первой среды: закройте отчёт в Power BI Desktop и нажмите «Зафиксировать» —
@@ -394,6 +408,7 @@ const ERR = {
   cfg_bad_kind: p => `У среды ${p.code} неизвестный тип.`,
   cfg_no_host: p => `У среды ${p.code} укажите имя сервера и общую папку.`,
   cfg_bad_keep: "Число копий в архиве — целое число.",
+  cfg_bad_url: p => `Ссылка на репозиторий должна начинаться с http:// или https:// — «${p.url}».`,
   forbidden: "Запрос отклонён.",
   internal: p => `Внутренняя ошибка: ${p.detail}`,
   not_found: "Неизвестная команда."
@@ -490,6 +505,8 @@ function render() {
   $("#setup").style.display = S.envs.some(e => e.configured) ? "none" : "block";
   $("#hint").style.display = all.length && all.every(x => !x.versions.length) ? "block" : "none";
   $("#footer").textContent = `Версии отчётов ${S.version}`;
+  const repo = $("#btnRepo");
+  if (S.repo_url) { repo.href = S.repo_url; repo.style.display = ""; } else { repo.style.display = "none"; }
 
   const g = $("#grid");
   g.style.setProperty("--envs", S.envs.length);
@@ -814,6 +831,7 @@ function readSettingsForm() {
   CFG.server_param = $("#sParam").value;
   CFG.archive_root = $("#sArch").value;
   CFG.archive_keep = $("#sKeep").value;
+  CFG.repo_url = $("#sRepo").value;
   document.querySelectorAll("[data-ef]").forEach(el => {
     const env = CFG.envs[+el.dataset.ei];
     env[el.dataset.ef] = el.type === "checkbox" ? el.checked : el.value;
@@ -877,6 +895,8 @@ function drawSettings() {
       <div class="c6"><span class="flabel">Папка архива прежних копий</span><input type="text" id="sArch" value="${esc(CFG.archive_root || "")}" placeholder="${esc(INFO.archive_default)}">
         <div class="muted" style="margin-top:4px">пусто — рядом с приложением. Для сетевой среды архив лежит на том же сервере.</div></div>
       <div class="c2"><span class="flabel">Хранить копий</span><input type="text" id="sKeep" value="${esc(CFG.archive_keep ?? 10)}"></div>
+      <div class="c12"><span class="flabel">Ссылка на репозиторий приложения (кнопка Gitea вверху)</span><input type="text" id="sRepo" value="${esc(CFG.repo_url || "")}" placeholder="http://git.example.lan:3000/user/report-manager">
+        <div class="muted" style="margin-top:4px">пусто — кнопка скрыта</div></div>
     </div>
     <div class="muted" style="margin-top:14px">Этот компьютер: ${esc(INFO.computer)} · ${esc(INFO.user)} · IP ${esc(INFO.ips.join(", ") || "—")} · приложение ${esc(INFO.version)} в ${esc(INFO.app_dir)}</div>
     <div class="foot"><button class="btn" id="sNo">Отмена</button><button class="btn primary" id="sYes">Сохранить</button></div>`, true);
@@ -1099,6 +1119,7 @@ load().then(() => {
     });
   }
 });
+window.addEventListener("scroll", () => $("#topbar").classList.toggle("scrolled", window.scrollY > 4), { passive: true });
 setInterval(() => { if (!$("#veil").classList.contains("show") && !document.hidden) load(); }, 10000);
 </script>
 </body>
