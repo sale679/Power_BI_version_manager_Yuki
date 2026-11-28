@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = APP_DIR / "config.json"
@@ -127,6 +127,7 @@ def apply_config(cfg: dict) -> None:
     param = str(cfg.get("server_param") or "Server")
     SERVER_RE = re.compile(
         r'(expression\s+' + re.escape(param) + r'\s*=\s*")([^"]*)(")')
+    CONFIG["dwh"] = [normalize_dwh(s) for s in cfg.get("dwh", [])]
     archive = str(cfg.get("archive_root") or "").strip()
     ARCHIVE_ROOT = Path(archive) if archive else APP_DIR / "archive"
     ARCHIVE_DIR_NAME = str(cfg.get("archive_dir_name") or "_archive")
@@ -175,6 +176,8 @@ def validate_config(cfg: dict) -> dict:
         "archive_keep": keep,
         "repo_url": _safe_url(cfg.get("repo_url")),
         "envs": envs,
+        "dwh": [normalize_dwh(s) for s in cfg.get("dwh", [])
+                if str(s.get("server", "")).strip()],
     }
 
 
@@ -399,6 +402,133 @@ def open_status(root: Path, pbip: str) -> str:
     return "no"
 
 
+# ---------------------------------------------------------- DWH status
+
+DWH_DEFAULT_QUERY = (
+    "WITH lr AS (SELECT MAX(started_at) AS s FROM raw.etl_log)\n"
+    "SELECT\n"
+    "  (SELECT MAX(finished_at) FROM raw.etl_log\n"
+    "   WHERE status = 'success') AS last_update,\n"
+    "  (SELECT COUNT(*) FROM raw.etl_log l, lr\n"
+    "   WHERE l.started_at >= DATEADD(minute, -30, lr.s)\n"
+    "     AND l.status = 'error') AS errors,\n"
+    "  (SELECT COUNT(*) FROM raw.etl_log l, lr\n"
+    "   WHERE l.started_at >= DATEADD(minute, -30, lr.s)\n"
+    "     AND l.status = 'running') AS running"
+)
+DWH_CHECK_SECONDS = 60
+_DWH_STATE: dict = {}
+_DWH_WAKE = threading.Event()
+
+# Reads one row with the built-in .NET SqlClient: no Python packages.
+# Parameters come as JSON on stdin, so nothing is quoted in the command.
+_PS_SQL = (
+    "$ErrorActionPreference='Stop';"
+    "[Console]::InputEncoding=[Text.Encoding]::UTF8;"
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+    "$p=[Console]::In.ReadToEnd()|ConvertFrom-Json;"
+    "try{"
+    "$b=New-Object System.Data.SqlClient.SqlConnectionStringBuilder;"
+    "$b['Data Source']=$p.server;$b['Initial Catalog']=$p.database;"
+    "$b['Connect Timeout']=8;$b['Application Name']='ReportManager';"
+    "if($p.user){$b['User ID']=$p.user;$b['Password']=$p.password}"
+    "else{$b['Integrated Security']=$true};"
+    "$cn=New-Object System.Data.SqlClient.SqlConnection $b.ConnectionString;"
+    "$cn.Open();$c=$cn.CreateCommand();$c.CommandText=$p.query;"
+    "$c.CommandTimeout=20;$r=$c.ExecuteReader();$row=@{};"
+    "if($r.Read()){for($i=0;$i -lt $r.FieldCount;$i++){"
+    "$v=$r.GetValue($i);"
+    "if($v -is [DateTime]){$v=$v.ToString('s')}"
+    "elseif($v -is [DBNull]){$v=$null};"
+    "$row[$r.GetName($i)]=$v}};"
+    "$cn.Close();"
+    "ConvertTo-Json -InputObject @{ok=$true;row=$row} -Compress"
+    "}catch{"
+    "ConvertTo-Json -InputObject @{ok=$false;error=$_.Exception.Message}"
+    " -Compress}"
+)
+
+
+def normalize_dwh(src: dict) -> dict:
+    """Fill defaults of a DWH status source."""
+    try:
+        stale = max(1.0, float(src.get("stale_hours") or 24))
+    except (TypeError, ValueError) as exc:
+        raise AppError("cfg_bad_stale") from exc
+    return {
+        "title": str(src.get("title", "")).strip() or "DWH",
+        "server": str(src.get("server", "")).strip(),
+        "database": str(src.get("database", "")).strip(),
+        "user": str(src.get("user", "")).strip(),
+        "password": str(src.get("password", "")),
+        "query": str(src.get("query", "")).strip(),
+        "stale_hours": stale,
+    }
+
+
+def query_dwh(src: dict) -> dict:
+    """Run the status query of one DWH; {"ok", "row"} or {"ok", "error"}."""
+    if os.name != "nt":
+        return {"ok": False, "error": "Windows only"}
+    if not src["server"] or not src["database"]:
+        return {"ok": False, "error": "server/database not set"}
+    payload = dict(src, query=src["query"] or DWH_DEFAULT_QUERY)
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             _PS_SQL],
+            input=json.dumps(payload).encode("utf-8"),
+            capture_output=True, timeout=45,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        out = res.stdout.decode("utf-8-sig", errors="replace").strip()
+        return json.loads(out) if out else {
+            "ok": False,
+            "error": res.stderr.decode("utf-8", "replace")[-300:]}
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _refresh_dwh() -> None:
+    """Query every configured DWH and keep the results."""
+    for idx, src in enumerate(list(CONFIG.get("dwh", []))):
+        res = query_dwh(src)
+        res["checked"] = now_iso()
+        _DWH_STATE[(idx, src["server"], src["database"])] = res
+
+
+def _dwh_watcher() -> None:
+    """Background loop for the DWH status."""
+    while True:
+        try:
+            _refresh_dwh()
+        except Exception:  # noqa: BLE001 - keep the loop alive
+            log.exception("dwh check failed")
+        _DWH_WAKE.wait(DWH_CHECK_SECONDS)
+        _DWH_WAKE.clear()
+
+
+def dwh_state() -> list[dict]:
+    """DWH status for the UI (passwords are not sent)."""
+    out = []
+    for idx, src in enumerate(CONFIG.get("dwh", [])):
+        res = _DWH_STATE.get((idx, src["server"], src["database"]), {})
+        row = res.get("row") or {}
+        out.append({
+            "title": src["title"],
+            "server": src["server"],
+            "database": src["database"],
+            "stale_hours": src["stale_hours"],
+            "pending": not res,
+            "ok": bool(res.get("ok")),
+            "error": res.get("error"),
+            "last_update": row.get("last_update"),
+            "errors": row.get("errors"),
+            "running": row.get("running"),
+            "checked": res.get("checked"),
+        })
+    return out
+
+
 # ------------------------------------------------------------ scanning
 
 def scan_env(env: str) -> dict[str, str]:
@@ -565,6 +695,7 @@ def build_state() -> dict:
             "now": now_iso(),
             "version": __version__,
             "repo_url": CONFIG.get("repo_url", ""),
+            "dwh": dwh_state(),
         }
 
 
@@ -1008,8 +1139,11 @@ def act_get_config(body: dict) -> dict:
         ips = []
     domain = os.environ.get("USERDOMAIN", "")
     user = getpass.getuser()
+    public = dict(CONFIG)
+    public["dwh"] = [dict(s, password="", has_password=bool(s["password"]))
+                     for s in CONFIG.get("dwh", [])]
     return {
-        "config": CONFIG,
+        "config": public,
         "info": {
             "computer": socket.gethostname(),
             "user": f"{domain}\\{user}" if domain else user,
@@ -1024,14 +1158,42 @@ def act_get_config(body: dict) -> dict:
 def act_save_config(body: dict) -> dict:
     """Validate, save and apply settings from the settings screen."""
     with LOCK:
-        cfg = validate_config(body.get("config") or {})
+        raw_cfg = body.get("config") or {}
+        saved = CONFIG.get("dwh", [])
+        for idx, src in enumerate(raw_cfg.get("dwh", [])):
+            # Empty password field = keep the stored one for that login.
+            if (not src.get("password") and idx < len(saved)
+                    and saved[idx]["user"] == str(src.get("user", ""))
+                    .strip()):
+                src["password"] = saved[idx]["password"]
+        cfg = validate_config(raw_cfg)
         old_port = CONFIG.get("port")
         write_json(CONFIG_FILE, cfg)
         apply_config(cfg)
         reg = load_registry()
         journal(reg, "config_saved", envs=[e["code"] for e in cfg["envs"]])
         save_registry(reg)
+        _DWH_STATE.clear()
+        _DWH_WAKE.set()
         return {"restart": cfg["port"] != old_port}
+
+
+def act_test_dwh(body: dict) -> dict:
+    """Run the status query of a DWH from the settings screen."""
+    src = normalize_dwh(body.get("dwh") or {})
+    if not src["password"] and body.get("index") is not None:
+        # The page never gets saved passwords; reuse the stored one.
+        saved = CONFIG.get("dwh", [])
+        idx = int(body["index"])
+        if 0 <= idx < len(saved) and saved[idx]["user"] == src["user"]:
+            src["password"] = saved[idx]["password"]
+    return query_dwh(src)
+
+
+def act_refresh_dwh(body: dict) -> dict:
+    """Query the DWH status now."""
+    _refresh_dwh()
+    return {"dwh": dwh_state()}
 
 
 def act_test_path(body: dict) -> dict:
@@ -1082,6 +1244,8 @@ ACTIONS = {
     "get_config": act_get_config,
     "save_config": act_save_config,
     "test_path": act_test_path,
+    "test_dwh": act_test_dwh,
+    "refresh_dwh": act_refresh_dwh,
 }
 
 
@@ -1166,6 +1330,7 @@ def main() -> None:
         webbrowser.open(url)  # already running
         return
     threading.Thread(target=_open_watcher, daemon=True).start()
+    threading.Thread(target=_dwh_watcher, daemon=True).start()
     log.info("started %s on %s", __version__, url)
     if "--no-browser" not in sys.argv:
         webbrowser.open(url)

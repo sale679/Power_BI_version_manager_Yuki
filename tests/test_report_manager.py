@@ -166,6 +166,21 @@ class ReportManagerTest(unittest.TestCase):
                                   "repo_url": "http://git.lan/u/r"})
         self.assertEqual(cfg["repo_url"], "http://git.lan/u/r")
 
+    def test_dwh_password_hidden_and_kept(self) -> None:
+        rm.CONFIG_FILE = self.base / "config.json"
+        cfg = dict(rm.CONFIG, dwh=[{"title": "DWH", "server": "srv",
+                                    "database": "db", "user": "etl",
+                                    "password": "secret"}])
+        rm.apply_config(cfg)
+        public = rm.act_get_config({})["config"]["dwh"][0]
+        self.assertEqual(public["password"], "")
+        self.assertTrue(public["has_password"])
+        sent = dict(rm.CONFIG, dwh=[dict(public)])
+        rm.act_save_config({"config": sent})
+        self.assertEqual(rm.CONFIG["dwh"][0]["password"], "secret")
+        with self.assertRaises(rm.AppError):
+            rm.normalize_dwh({"server": "s", "stale_hours": "x"})
+
     def test_unconfigured_env_is_skipped(self) -> None:
         rm.apply_config({"envs": [{"code": "DEV", "title": "Dev",
                                    "root": ""}]})

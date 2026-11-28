@@ -56,6 +56,25 @@ button { font: inherit; color: inherit; cursor: pointer; }
 /* header */
 header { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
 a.btn { text-decoration: none; color: inherit; }
+
+/* DWH status */
+.dwhbar { display: flex; gap: 8px; flex-wrap: wrap; }
+.dwh {
+  display: inline-flex; align-items: center; gap: 9px; height: 36px; padding: 0 12px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--panel); font-size: 12.5px;
+  white-space: nowrap;
+}
+.dwh:hover { border-color: var(--faint); }
+.dwh .lamp { width: 9px; height: 9px; border-radius: 50%; flex: none; box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 18%, transparent); }
+.dwh .nm { font-weight: 650; }
+.dwh .tm { font-weight: 600; font-variant-numeric: tabular-nums; }
+.dwh .ago { color: var(--muted); }
+.dwh.s-ok { color: var(--ok); } .dwh.s-warn { color: var(--old); } .dwh.s-bad { color: var(--bad); }
+.dwh.s-run { color: #2563eb; } .dwh.s-wait { color: var(--faint); }
+.dwh .lamp { background: currentColor; }
+.dwh .txt { color: var(--text); display: inline-flex; gap: 6px; align-items: baseline; }
+.dwh.s-run .lamp { animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .35; } }
 .logo {
   width: 42px; height: 42px; border-radius: 12px; flex: none;
   background: linear-gradient(135deg, #8bc34f, #2f9e6e);
@@ -101,7 +120,7 @@ h1 { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: -.01em; }
 .pop label:hover { background: var(--panel-2); }
 .pop input[type=checkbox] { accent-color: var(--go); width: 15px; height: 15px; }
 .pop .row { display: flex; gap: 6px; margin-top: 8px; }
-.legend { display: flex; gap: 14px; color: var(--muted); font-size: 12.5px; margin-left: auto; flex-wrap: wrap; }
+.legend { display: flex; gap: 14px; color: var(--muted); font-size: 12.5px; flex-wrap: wrap; justify-content: flex-end; }
 .legend span { display: inline-flex; align-items: center; gap: 6px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 
@@ -339,15 +358,18 @@ table.codes td:first-child { font-family: Consolas, monospace; white-space: nowr
     </div>
     <button class="chip-filter on" data-f="all">Все <b id="cntAll"></b></button>
     <button class="chip-filter" data-f="attn">Требуют внимания <b id="cntAttn"></b></button>
-    <div class="legend">
-      <span><i class="dot" style="background:var(--ok)"></i>Актуальная</span>
-      <span><i class="dot" style="background:var(--old)"></i>Устарела</span>
-      <span><i class="dot" style="background:var(--chg)"></i>Изменён, версия не зафиксирована</span>
-      <span><i class="dot" style="background:var(--new)"></i>Без версии</span>
-      <span><i class="dot" style="background:var(--bad)"></i>Ошибка</span>
-    </div>
+    <div class="grow"></div>
+    <div class="dwhbar" id="dwh"></div>
   </div>
  </div>
+
+  <div class="legend" style="margin:0 0 10px">
+    <span><i class="dot" style="background:var(--ok)"></i>Актуальная</span>
+    <span><i class="dot" style="background:var(--old)"></i>Устарела</span>
+    <span><i class="dot" style="background:var(--chg)"></i>Изменён, версия не зафиксирована</span>
+    <span><i class="dot" style="background:var(--new)"></i>Без версии</span>
+    <span><i class="dot" style="background:var(--bad)"></i>Ошибка</span>
+  </div>
 
   <div class="alert" id="hint" style="display:none;margin-bottom:14px">
     Версий пока нет. Начните с первой среды: закройте отчёт в Power BI Desktop и нажмите «Зафиксировать» —
@@ -408,6 +430,7 @@ const ERR = {
   cfg_bad_kind: p => `У среды ${p.code} неизвестный тип.`,
   cfg_no_host: p => `У среды ${p.code} укажите имя сервера и общую папку.`,
   cfg_bad_keep: "Число копий в архиве — целое число.",
+  cfg_bad_stale: "«Тревога через, ч» — число часов.",
   cfg_bad_url: p => `Ссылка на репозиторий должна начинаться с http:// или https:// — «${p.url}».`,
   forbidden: "Запрос отклонён.",
   internal: p => `Внутренняя ошибка: ${p.detail}`,
@@ -505,6 +528,7 @@ function render() {
   $("#setup").style.display = S.envs.some(e => e.configured) ? "none" : "block";
   $("#hint").style.display = all.length && all.every(x => !x.versions.length) ? "block" : "none";
   $("#footer").textContent = `Версии отчётов ${S.version}`;
+  renderDwh();
   const repo = $("#btnRepo");
   if (S.repo_url) { repo.href = S.repo_url; repo.style.display = ""; } else { repo.style.display = "none"; }
 
@@ -596,6 +620,47 @@ function prodLine(r, e) {
       <div class="tools"><button class="ibtn go" data-act="prodok" data-r="${esc(r.id)}" data-e="${esc(e.code)}" data-v="${esc(pend.version)}">${ICON.check}Перенёс</button></div>`;
   }
   return h + "</div>";
+}
+
+/* ---------- DWH status ---------- */
+function ago(iso) {
+  const min = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
+  if (min < 1) return "только что";
+  if (min < 60) return `${min} мин назад`;
+  const h = Math.floor(min / 60), m = min % 60;
+  if (h < 24) return m ? `${h} ч ${m} мин назад` : `${h} ч назад`;
+  const d = Math.floor(h / 24);
+  return `${d} дн ${h % 24} ч назад`;
+}
+function renderDwh() {
+  const list = S.dwh || [];
+  $("#dwh").innerHTML = list.map(d => {
+    let cls, title, txt;
+    if (d.pending) {
+      cls = "s-wait"; title = "Проверяю…"; txt = "проверяю…";
+    } else if (!d.ok) {
+      cls = "s-bad"; title = `Не удалось прочитать ${d.server}/${d.database}:\n${d.error || ""}`; txt = "нет связи";
+    } else if (!d.last_update) {
+      cls = "s-bad"; title = "Запрос не вернул дату обновления"; txt = "нет данных";
+    } else {
+      const ageH = (Date.now() - new Date(d.last_update).getTime()) / 3600000;
+      const when = new Date(d.last_update);
+      const today = new Date().toDateString() === when.toDateString();
+      const tm = (today ? "сегодня " : when.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" }) + " ") +
+        when.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+      txt = `<span class="tm">${esc(tm)}</span><span class="ago">${esc(ago(d.last_update))}</span>`;
+      const notes = [`Последнее успешное обновление: ${fmtDate(d.last_update)}`];
+      if (d.running) { cls = "s-run"; notes.push("Сейчас идёт загрузка"); }
+      else if (ageH > d.stale_hours) { cls = "s-bad"; notes.push(`Не обновлялся больше ${d.stale_hours} ч`); }
+      else if (d.errors) { cls = "s-warn"; notes.push(`Ошибок в последнем прогоне: ${d.errors}`); }
+      else cls = "s-ok";
+      notes.push(`${d.server} / ${d.database}`, `проверено ${fmtDate(d.checked)} · нажмите, чтобы проверить сейчас`);
+      title = notes.join("\n");
+    }
+    const extra = d.ok && d.running ? " · идёт загрузка" : (d.ok && d.errors ? ` · ошибок: ${d.errors}` : "");
+    return `<button class="dwh ${cls}" data-act="dwhrefresh" title="${esc(title)}"><span class="lamp"></span>
+      <span class="txt"><span class="nm">${esc(d.title)}</span>${txt}${extra ? `<span class="ago">${esc(extra)}</span>` : ""}</span></button>`;
+  }).join("");
 }
 
 /* ---------- report picker ---------- */
@@ -836,6 +901,9 @@ function readSettingsForm() {
     const env = CFG.envs[+el.dataset.ei];
     env[el.dataset.ef] = el.type === "checkbox" ? el.checked : el.value;
   });
+  document.querySelectorAll("[data-df]").forEach(el => {
+    CFG.dwh[+el.dataset.di][el.dataset.df] = el.value;
+  });
 }
 
 function rootPreview(env) {
@@ -898,6 +966,28 @@ function drawSettings() {
       <div class="c12"><span class="flabel">Ссылка на репозиторий приложения (кнопка Gitea вверху)</span><input type="text" id="sRepo" value="${esc(CFG.repo_url || "")}" placeholder="http://git.example.lan:3000/user/report-manager">
         <div class="muted" style="margin-top:4px">пусто — кнопка скрыта</div></div>
     </div>
+    <h4>Обновление DWH — необязательно</h4>
+    <div class="muted" style="margin:-4px 0 10px">Вверху страницы покажется дата и время последнего обновления каждой базы.
+      Вход — под вашей учёткой Windows; SQL-логин указывайте, только если Windows-вход не пускает.</div>
+    ${(CFG.dwh || []).map((d, k) => `<div class="envcard">
+      <div class="top"><b>${esc(d.title || "Новая база")}</b><div class="grow"></div>
+        <button class="ibtn" data-sact="dwhdel" data-ei="${k}" title="Убрать">${ICON.x}</button></div>
+      <div class="fgrid">
+        <div class="c3"><span class="flabel">Название</span><input type="text" data-di="${k}" data-df="title" value="${esc(d.title || "")}" placeholder="DWH прод"></div>
+        <div class="c4"><span class="flabel">SQL Server</span><input type="text" data-di="${k}" data-df="server" value="${esc(d.server || "")}" placeholder="localhost или server.lan"></div>
+        <div class="c3"><span class="flabel">База</span><input type="text" data-di="${k}" data-df="database" value="${esc(d.database || "")}" placeholder="Yuki-BI"></div>
+        <div class="c2"><span class="flabel">Тревога через, ч</span><input type="text" data-di="${k}" data-df="stale_hours" value="${esc(d.stale_hours ?? 24)}"></div>
+        <div class="c3"><span class="flabel">SQL-логин (необязательно)</span><input type="text" data-di="${k}" data-df="user" value="${esc(d.user || "")}" placeholder="пусто — Windows"></div>
+        <div class="c3"><span class="flabel">Пароль</span><input type="password" data-di="${k}" data-df="password" value="" placeholder="${d.has_password ? "сохранён — оставьте пустым" : ""}"
+          style="width:100%;border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:8px;padding:6px 9px;font:inherit"></div>
+        <div class="c6" style="display:flex;align-items:flex-end;justify-content:flex-end">
+          <button class="btn sm" data-sact="dwhtest" data-ei="${k}">${ICON.check}Проверить</button></div>
+        <div class="c12"><span class="flabel">Запрос (необязательно) — одна строка с колонкой last_update; errors и running — по желанию</span>
+          <textarea data-di="${k}" data-df="query" rows="2" style="width:100%;font:12px Consolas,monospace" placeholder="пусто — из raw.etl_log: последняя успешная загрузка, ошибки и идущие шаги последнего прогона">${esc(d.query || "")}</textarea></div>
+      </div>
+      <div class="testres" id="dr${k}"></div>
+    </div>`).join("")}
+    <button class="btn sm" data-sact="dwhadd">+ Добавить базу</button>
     <div class="muted" style="margin-top:14px">Этот компьютер: ${esc(INFO.computer)} · ${esc(INFO.user)} · IP ${esc(INFO.ips.join(", ") || "—")} · приложение ${esc(INFO.version)} в ${esc(INFO.app_dir)}</div>
     <div class="foot"><button class="btn" id="sNo">Отмена</button><button class="btn primary" id="sYes">Сохранить</button></div>`, true);
   $("#sNo").onclick = closeModal;
@@ -1000,7 +1090,23 @@ document.addEventListener("click", async ev => {
   readSettingsForm();
   const k = +b.dataset.ei;
   const act = b.dataset.sact;
-  if (act === "add") {
+  if (act === "dwhadd") {
+    (CFG.dwh = CFG.dwh || []).push({ title: "", server: "", database: "", user: "", password: "", query: "", stale_hours: 24 });
+  } else if (act === "dwhdel") {
+    CFG.dwh.splice(k, 1);
+  } else if (act === "dwhtest") {
+    const out = $("#dr" + k);
+    out.className = "testres"; out.textContent = "Проверяю…";
+    try {
+      const res = await api("test_dwh", { dwh: CFG.dwh[k], index: k });
+      const row = res.row || {};
+      out.className = "testres " + (res.ok && row.last_update ? "ok" : "err");
+      out.textContent = !res.ok ? `Ошибка: ${res.error}`
+        : row.last_update ? `✓ Последнее обновление: ${fmtDate(row.last_update)}${row.errors ? ` · ошибок: ${row.errors}` : ""}`
+        : "Запрос выполнился, но не вернул колонку last_update.";
+    } catch (e) { out.className = "testres err"; out.textContent = errText(e); }
+    return;
+  } else if (act === "add") {
     CFG.envs.push({ code: "", title: "", kind: "local", root: "", server: "", prod: false });
   } else if (act === "del") {
     const e = CFG.envs[k];
@@ -1038,6 +1144,11 @@ document.addEventListener("click", async ev => {
     if (act === "fix") return fixModal(r, e);
     if (act === "history") return historyModal(r);
     if (act === "settings") return settingsModal();
+    if (act === "dwhrefresh") {
+      b.classList.add("s-wait");
+      const res = await api("refresh_dwh", {});
+      S.dwh = res.dwh; renderDwh(); return;
+    }
     if (act === "openfolder") return await api("open", { report: r, env: e, what: "folder" });
     if (act === "openreport") return await api("open", { report: r, env: e, what: "report" });
     if (act === "openroot") return await api("open_path", { key });
