@@ -433,6 +433,12 @@ const ERR = {
   cfg_bad_stale: "«Тревога через, ч» — число часов.",
   cfg_bad_url: p => `Ссылка на репозиторий должна начинаться с http:// или https:// — «${p.url}».`,
   forbidden: "Запрос отклонён.",
+  code_no_path: "У базы не указана «Папка с кодом» (Настройки → Обновление DWH).",
+  code_git_failed: p => `Git: ${p.detail}`,
+  code_no_message: "Напишите сообщение коммита.",
+  code_detached: "Репозиторий не на ветке (detached HEAD) — переключитесь на ветку вручную.",
+  code_unknown_files: p => `Эти файлы уже не изменены — обновите окно: ${(p.files || []).join(", ")}`,
+  code_target_dirty: p => `На сервере есть незакоммиченные правки (${p.count}) — pull отменён, чтобы их не потерять:\n${(p.files || []).join("\n")}`,
   internal: p => `Внутренняя ошибка: ${p.detail}`,
   not_found: "Неизвестная команда."
 };
@@ -735,14 +741,121 @@ async function compareModal(fresh) {
     </div>`;
   }).join("") || `<div class="muted">Для сверки структуры нужны минимум две базы в «Настройках» → «Обновление DWH».</div>`;
 
+  const needSync = ref && ref.ok && (ref.dirty || code.slice(1).some(c => c.ok && c.compare && c.compare.relation !== "same"));
+  const syncBtn = ref && ref.ok && code.length > 1
+    ? `<button class="btn sm ${needSync ? "primary" : ""}" id="kSync" style="margin-top:8px">${ICON.wand}Выровнять код…</button>` : "";
   openModal(`<h3>Сверка DWH</h3>
     <p class="lead">Первая база в настройках — эталон, остальные сравниваются с ней. Проверено ${fmtDate(r.checked)}; в фоне — раз в 10 минут.</p>
-    <h4>Версия кода</h4>${codeHtml}
+    <h4>Версия кода</h4>${codeHtml}${syncBtn}
     <h4>Структура базы — схемы ${esc((r.schemas || []).join(", "))}${r.ignore && r.ignore.length ? ` <span class="muted">(без ${esc(r.ignore.join(", "))})</span>` : ""}</h4>
     ${pairsHtml}
     <div class="foot"><button class="btn" id="kNo">Закрыть</button><button class="btn primary" id="kGo">Сверить сейчас</button></div>`, true);
   $("#kNo").onclick = closeModal;
   $("#kGo").onclick = async () => { await compareModal(true); load(); };
+  if ($("#kSync")) $("#kSync").onclick = () => syncModal();
+}
+
+/* ---------- code sync: commit + push on the reference, pull on targets ---------- */
+async function syncModal() {
+  openModal(`<h3>Выровнять код DWH</h3><p class="lead">Получаю состояние репозиториев (git fetch)…</p>`, true);
+  let st;
+  try { st = await api("code_status", {}); }
+  catch (e) { await compareModal(false); if (!e.silent) toast(errText(e), true); return; }
+  const ref = st.ref;
+  const short = s => esc((s || "").slice(0, 8));
+  const pushState = ref.upstream
+    ? (ref.ahead ? `<span class="b-old">● не отправлено коммитов: ${ref.ahead}</span>` : `<span class="b-ok">● всё отправлено в ${esc(ref.upstream)}</span>`) +
+      (ref.behind ? ` · <span class="b-old">в ${esc(ref.upstream)} есть ${ref.behind} новых коммитов — сначала git pull на dev</span>` : "")
+    : `<span class="b-old">● ветка ещё не отправлена на сервер</span>`;
+  const files = ref.changes.map((f, k) => `<label class="check" style="padding:3px 0">
+      <input type="checkbox" data-file="${k}" ${f.untracked ? "" : "checked"}>
+      <span style="font-family:Consolas,monospace;font-size:12.5px">${esc(f.code)}</span> ${esc(f.path)}
+      ${f.untracked ? '<span class="muted">(новый файл)</span>' : ""}</label>`).join("");
+  const refHtml = `<div class="envcard">
+    <div class="top"><b>${esc(ref.title)}</b> <span class="muted">— эталон</span><div class="grow"></div>
+      <span class="muted">ветка <b>${esc(ref.branch)}</b> · ${short(ref.sha)}</span></div>
+    <div style="margin-bottom:8px">${pushState}${ref.fetched ? "" : ' · <span class="b-missing">git fetch не удался — состояние сервера может быть устаревшим</span>'}</div>
+    ${ref.changes.length ? `<div class="flabel">Незакоммиченные файлы — что включить в коммит</div>
+      <div style="max-height:220px;overflow:auto;border:1px solid var(--line);border-radius:10px;padding:6px 10px">${files}</div>
+      <div class="row" style="display:flex;gap:6px;margin:6px 0 10px"><button class="btn sm" id="yAll">Все</button><button class="btn sm" id="yTracked">Только изменённые</button><button class="btn sm" id="yNone">Ни одного</button></div>
+      <div class="field"><label>Сообщение коммита</label><input type="text" id="yMsg" placeholder="Что изменилось"></div>`
+      : `<div class="muted" style="margin-bottom:8px">Незакоммиченных файлов нет.</div>`}
+    <button class="btn primary" id="yPush">Закоммитить и отправить</button>
+    <span class="muted" style="margin-left:8px">git add + commit + push в ${esc(ref.upstream || "origin/" + ref.branch)}</span>
+    <div id="yPushRes" class="testres"></div>
+  </div>`;
+
+  const tHtml = st.targets.map(t => {
+    if (!t.ok) return `<div class="envcard"><b>${esc(t.title)}</b><div class="b-missing" style="margin-top:6px">● ${esc(t.error)}</div></div>`;
+    const c = t.compare || {};
+    const same = c.relation === "same";
+    let why = "", canPull = false;
+    if (same) why = `<span class="b-ok">● уже совпадает с ${esc(ref.title)}</span>`;
+    else if (t.changes.length) why = `<span class="b-missing">● на сервере есть незакоммиченные правки (${t.changes.length}) — pull отключён, чтобы их не потерять:</span>
+      <div class="muted" style="font-family:Consolas,monospace;font-size:12px">${t.changes.slice(0, 8).map(x => esc(x.path)).join("<br>")}</div>`;
+    else if (c.relation === "ahead" || c.relation === "diverged") why = `<span class="b-missing">● на сервере есть коммиты, которых нет в ${esc(ref.title)} — выровняйте вручную</span>`;
+    else if (!t.ref_on_branch) {
+      const link = ref.web ? `${ref.web}/compare/${encodeURIComponent(t.branch)}...${encodeURIComponent(ref.branch)}` : "";
+      why = `<span class="b-old">● коммита ${short(ref.sha)} ещё нет в ветке <b>${esc(t.branch)}</b> на сервере Git.</span>
+        ${ref.branch !== t.branch ? `<br><span class="muted">${esc(ref.title)} на ветке <b>${esc(ref.branch)}</b>, ${esc(t.title)} — на <b>${esc(t.branch)}</b>. Сначала отправьте коммит (выше) и влейте <b>${esc(ref.branch)}</b> в <b>${esc(t.branch)}</b>${link ? ` — <a href="${esc(link)}" target="_blank" rel="noopener">открыть слияние в Gitea</a>` : ""}.</span>` : `<br><span class="muted">Сначала нажмите «Закоммитить и отправить» выше.</span>`}`;
+    } else { canPull = true; why = `<span class="b-old">● отстаёт на ${c.behind || "?"} ${plural(c.behind || 0, "коммит", "коммита", "коммитов")} — можно подтянуть</span>`; }
+    return `<div class="envcard">
+      <div class="top"><b>${esc(t.title)}</b><div class="grow"></div><span class="muted">ветка <b>${esc(t.branch)}</b> · ${short(t.sha)} · ${fmtDate(t.date)}</span></div>
+      <div style="margin-bottom:8px">${why}</div>
+      ${canPull ? `<label class="check" style="margin-bottom:8px"><input type="checkbox" data-pullok="${t.index}"> Понимаю: обновляю код на ${esc(t.title)} (git pull --ff-only). Структура базы изменится после ближайшего прогона ETL там.</label>
+        <button class="btn primary" data-pull="${t.index}" disabled>Подтянуть (git pull)</button>` : ""}
+      <div id="yPullRes${t.index}" class="testres"></div>
+    </div>`;
+  }).join("") || `<div class="muted">У других баз не указана «Папка с кодом» — подтягивать некуда.</div>`;
+
+  openModal(`<h3>Выровнять код DWH</h3>
+    <p class="lead">Шаг 1 — отправить изменения ${esc(ref.title)} на сервер Git. Шаг 2 — подтянуть их на остальные базы.
+      Слияние веток и перезапись чужих правок кнопка не делает — только безопасная перемотка вперёд.</p>
+    ${refHtml}
+    ${tHtml}
+    <div class="foot"><button class="btn" id="yBack">← К сверке</button><button class="btn" id="yRe">Обновить</button></div>`, true);
+
+  const boxes = () => [...document.querySelectorAll("[data-file]")];
+  const syncPushBtn = () => {
+    const n = boxes().filter(b => b.checked).length;
+    const canPushOnly = !ref.upstream || ref.ahead > 0;
+    $("#yPush").disabled = !n && !canPushOnly;
+    $("#yPush").textContent = n ? `Закоммитить (${n}) и отправить` : "Отправить (push)";
+  };
+  boxes().forEach(b => b.onchange = syncPushBtn);
+  if ($("#yAll")) {
+    $("#yAll").onclick = () => { boxes().forEach(b => b.checked = true); syncPushBtn(); };
+    $("#yTracked").onclick = () => { boxes().forEach(b => b.checked = !ref.changes[+b.dataset.file].untracked); syncPushBtn(); };
+    $("#yNone").onclick = () => { boxes().forEach(b => b.checked = false); syncPushBtn(); };
+  }
+  syncPushBtn();
+  $("#yPush").onclick = async () => {
+    const picked = boxes().filter(b => b.checked).map(b => ref.changes[+b.dataset.file].path);
+    if (picked.length && !$("#yMsg").value.trim()) { toast("Напишите сообщение коммита", true); $("#yMsg").focus(); return; }
+    $("#yPush").disabled = true; $("#yPushRes").className = "testres"; $("#yPushRes").textContent = "Выполняю…";
+    try {
+      const res = await api("code_commit_push", { files: picked, message: picked.length ? $("#yMsg").value.trim() : "" });
+      toast(res.sha ? `Коммит ${res.sha.slice(0, 8)} отправлен в ${res.branch}` : `Ветка ${res.branch} отправлена`);
+      await syncModal();
+    } catch (e) {
+      $("#yPush").disabled = false; $("#yPushRes").className = "testres err"; $("#yPushRes").textContent = errText(e);
+    }
+  };
+  document.querySelectorAll("[data-pullok]").forEach(ch => ch.onchange = () => {
+    document.querySelector(`[data-pull="${ch.dataset.pullok}"]`).disabled = !ch.checked;
+  });
+  document.querySelectorAll("[data-pull]").forEach(btn => btn.onclick = async () => {
+    const idx = +btn.dataset.pull;
+    const out = $("#yPullRes" + idx);
+    btn.disabled = true; out.className = "testres"; out.textContent = "git pull…";
+    try {
+      const res = await api("code_pull", { index: idx });
+      toast(`Код обновлён: ${res.old.slice(0, 8)} → ${res.new.slice(0, 8)}`);
+      await syncModal();
+    } catch (e) { btn.disabled = false; out.className = "testres err"; out.textContent = errText(e); }
+  });
+  $("#yBack").onclick = () => compareModal(true);
+  $("#yRe").onclick = () => syncModal();
 }
 
 /* ---------- report picker ---------- */
@@ -797,6 +910,8 @@ const J = {
   prod_confirmed: d => `Перенесена на сервер <b>v${esc(d.version)}</b>`,
   report_renamed: d => `Отчёт переименован: ${esc(d.old)} → <b>${esc(d.new)}</b>`,
   report_deleted: d => `Отчёт удалён из списка: ${esc(d.name)}`,
+  code_pushed: d => `Код отправлен: ветка <b>${esc(d.branch)}</b>${d.sha ? `, коммит ${esc(d.sha.slice(0, 8))} (${d.files} файл.) — ${esc(d.message)}` : ""}`,
+  code_pulled: d => `Код подтянут: ${esc((d.old || "").slice(0, 8))} → <b>${esc((d.new || "").slice(0, 8))}</b> (${esc(d.branch)})`,
   config_saved: d => `Сохранены настройки (${esc((d.envs || []).join(", "))})`
 };
 function repName(id) { return (S.reports.find(r => r.id === id) || {}).name || id || ""; }
@@ -1315,6 +1430,7 @@ load().then(() => {
   const m = location.hash.match(/^#(copy|history)=(.+)$/);
   if (m && S) (m[1] === "copy" ? copyModal : historyModal)(decodeURIComponent(m[2]));
   if (location.hash === "#compare") compareModal(true);
+  if (location.hash === "#sync") syncModal();
   if (location.hash.startsWith("#settings")) {
     settingsModal().then(() => {
       const n = location.hash.match(/howto=(\d+)/);

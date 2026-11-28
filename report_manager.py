@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = APP_DIR / "config.json"
@@ -654,8 +654,12 @@ def diff_schemas(ref: dict, other: dict) -> dict:
             "total": total}
 
 
-def _git(path: str, *args: str) -> str:
-    """Run git in a repository (also on a network share)."""
+def _git(path: str, *args: str, strip: bool = True) -> str:
+    """Run git in a repository (also on a network share).
+
+    strip=False keeps the output intact: in "git status --porcelain"
+    the leading space is part of the status code.
+    """
     res = subprocess.run(
         ["git", "-c", "safe.directory=*", "-C", path, *args],
         capture_output=True, timeout=60,
@@ -663,7 +667,8 @@ def _git(path: str, *args: str) -> str:
     if res.returncode:
         raise OSError(res.stderr.decode("utf-8", "replace").strip()
                       or f"git {' '.join(args)} failed")
-    return res.stdout.decode("utf-8", "replace").strip()
+    out = res.stdout.decode("utf-8", "replace")
+    return out.strip() if strip else out
 
 
 def git_info(path: str) -> dict:
@@ -675,7 +680,8 @@ def git_info(path: str) -> dict:
         sha, date, subject, author = line.split("\x1f")
         branch = _git(path, "rev-parse", "--abbrev-ref", "HEAD")
         dirty = [x for x in _git(path, "status", "--porcelain",
-                                 "--untracked-files=no").splitlines() if x]
+                                 "--untracked-files=no",
+                                 strip=False).splitlines() if x]
         return {"ok": True, "sha": sha, "date": date, "subject": subject,
                 "author": author, "branch": branch, "dirty": len(dirty)}
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -755,6 +761,161 @@ def compare_summary() -> dict:
         "code_known": len(rel),
         "dirty": sum(c.get("dirty", 0) for c in code if c.get("ok")),
     }
+
+
+# ----------------------------------------------------------- code sync
+
+def _code_source(index: int) -> dict:
+    """DWH source by index (in the full list) with a code folder."""
+    sources = CONFIG.get("dwh", [])
+    if not 0 <= index < len(sources) or not sources[index]["code_path"]:
+        raise AppError("code_no_path")
+    return sources[index]
+
+
+def git_changes(path: str) -> list[dict]:
+    """Uncommitted files: [{"path", "code", "untracked"}]."""
+    out = _git(path, "-c", "core.quotepath=false", "status",
+               "--porcelain=v1", "-z", strip=False)
+    items = out.split("\0")
+    files, i = [], 0
+    while i < len(items):
+        entry = items[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        code, name = entry[:2], entry[3:]
+        if code[0] in "RC":
+            i += 1  # the next item is the old name of a rename
+        files.append({"path": name, "code": code.strip() or code,
+                      "untracked": code == "??"})
+    return files
+
+
+def _upstream_counts(path: str) -> dict:
+    """Commits not pushed / not pulled against the upstream branch."""
+    try:
+        upstream = _git(path, "rev-parse", "--abbrev-ref",
+                        "--symbolic-full-name", "@{u}")
+    except (OSError, subprocess.SubprocessError):
+        return {"upstream": None, "ahead": None, "behind": None}
+    counts = _git(path, "rev-list", "--left-right", "--count",
+                  "@{u}...HEAD").split()
+    return {"upstream": upstream, "behind": int(counts[0]),
+            "ahead": int(counts[1])}
+
+
+def _remote_web_url(path: str, remote: str = "origin") -> str:
+    """Web page of the remote repository (for links), if http(s)."""
+    try:
+        url = _git(path, "remote", "get-url", remote)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    url = re.sub(r"//[^/@]+@", "//", url)  # drop credentials, if any
+    if not re.match(r"^https?://", url):
+        return ""
+    return url[:-4] if url.endswith(".git") else url
+
+
+def act_code_status(body: dict) -> dict:
+    """State of the reference working copy and of every target."""
+    sources = CONFIG.get("dwh", [])
+    if not sources or not sources[0]["code_path"]:
+        raise AppError("code_no_path")
+    ref = sources[0]
+    path = ref["code_path"]
+    try:
+        _git(path, "fetch", "--quiet", "origin")
+        fetched = True
+    except (OSError, subprocess.SubprocessError):
+        fetched = False
+    info = git_info(path)
+    if not info.get("ok"):
+        raise AppError("code_git_failed", detail=info.get("error"))
+    ref_out = dict(info, title=ref["title"], index=0, fetched=fetched,
+                   changes=git_changes(path), web=_remote_web_url(path),
+                   **_upstream_counts(path))
+    targets = []
+    for idx, src in enumerate(sources[1:], start=1):
+        if not src["code_path"]:
+            continue
+        t = git_info(src["code_path"])
+        item = dict(t, title=src["title"], index=idx)
+        if t.get("ok"):
+            item["changes"] = [c for c in git_changes(src["code_path"])
+                               if not c["untracked"]]
+            item["compare"] = compare_commits(path, info["sha"], t["sha"])
+            # Is the reference commit already on the branch the target
+            # follows? Only then a fast-forward pull brings it there.
+            try:
+                _git(path, "merge-base", "--is-ancestor", info["sha"],
+                     f"origin/{t['branch']}")
+                item["ref_on_branch"] = True
+            except (OSError, subprocess.SubprocessError):
+                item["ref_on_branch"] = False
+        targets.append(item)
+    return {"ref": ref_out, "targets": targets}
+
+
+def act_code_commit_push(body: dict) -> dict:
+    """Commit chosen files in the reference copy and push the branch."""
+    with LOCK:
+        src = _code_source(0)
+        path = src["code_path"]
+        files = [str(f) for f in body.get("files") or []]
+        message = str(body.get("message", "")).strip()
+        known = {c["path"] for c in git_changes(path)}
+        unknown = [f for f in files if f not in known]
+        if unknown:
+            raise AppError("code_unknown_files", files=unknown)
+        committed = None
+        try:
+            if files:
+                if not message:
+                    raise AppError("code_no_message")
+                _git(path, "add", "--", *files)
+                _git(path, "commit", "-m", message, "--", *files)
+                committed = _git(path, "rev-parse", "HEAD")
+            branch = _git(path, "rev-parse", "--abbrev-ref", "HEAD")
+            if branch == "HEAD":
+                raise AppError("code_detached")
+            _git(path, "push", "-u", "origin", branch)
+        except OSError as exc:
+            raise AppError("code_git_failed", detail=str(exc)) from exc
+        reg = load_registry()
+        journal(reg, "code_pushed", env=src["title"], branch=branch,
+                sha=committed or "", files=len(files), message=message)
+        save_registry(reg)
+        return {"sha": committed, "branch": branch}
+
+
+def act_code_pull(body: dict) -> dict:
+    """Fast-forward a target working copy (git pull --ff-only)."""
+    with LOCK:
+        idx = int(body.get("index", -1))
+        if idx <= 0:
+            raise AppError("code_no_path")
+        src = _code_source(idx)
+        path = src["code_path"]
+        dirty = [c for c in git_changes(path) if not c["untracked"]]
+        if dirty:
+            raise AppError("code_target_dirty", count=len(dirty),
+                           files=[c["path"] for c in dirty[:10]])
+        before = git_info(path)
+        try:
+            branch = _git(path, "rev-parse", "--abbrev-ref", "HEAD")
+            if branch == "HEAD":
+                raise AppError("code_detached")
+            _git(path, "pull", "--ff-only", "origin", branch)
+        except OSError as exc:
+            raise AppError("code_git_failed", detail=str(exc)) from exc
+        after = git_info(path)
+        reg = load_registry()
+        journal(reg, "code_pulled", env=src["title"], branch=branch,
+                old=before.get("sha", ""), new=after.get("sha", ""))
+        save_registry(reg)
+        return {"old": before.get("sha"), "new": after.get("sha"),
+                "branch": branch}
 
 
 def act_compare_dwh(body: dict) -> dict:
@@ -1484,6 +1645,9 @@ ACTIONS = {
     "test_dwh": act_test_dwh,
     "refresh_dwh": act_refresh_dwh,
     "compare_dwh": act_compare_dwh,
+    "code_status": act_code_status,
+    "code_commit_push": act_code_commit_push,
+    "code_pull": act_code_pull,
 }
 
 

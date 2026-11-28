@@ -227,6 +227,65 @@ class ReportManagerTest(unittest.TestCase):
             rm.compare_commits(str(repo), info["sha"], "f" * 40)["relation"],
             "unknown")
 
+    @unittest.skipUnless(shutil.which("git"), "git not installed")
+    def test_code_sync_flow(self) -> None:
+        origin, dev, prod = (self.base / n
+                             for n in ("g_origin", "g_dev", "g_prod"))
+        ident = ("-c", "user.name=t", "-c", "user.email=t@t")
+        rm._git(str(self.base), "init", "-q", "--bare", "-b", "main",
+                str(origin))
+        rm._git(str(self.base), "clone", "-q", str(origin), str(dev))
+        (dev / "a.txt").write_text("1", "utf-8")
+        rm._git(str(dev), *ident, "add", "a.txt")
+        rm._git(str(dev), *ident, "commit", "-q", "-m", "init")
+        rm._git(str(dev), "push", "-q", "-u", "origin", "HEAD:main")
+        rm._git(str(self.base), "clone", "-q", str(origin), str(prod))
+        for repo in (dev, prod):
+            rm._git(str(repo), "config", "user.name", "t")
+            rm._git(str(repo), "config", "user.email", "t@t")
+        rm.CONFIG_FILE = self.base / "config.json"
+        rm.apply_config(dict(rm.CONFIG, dwh=[
+            {"title": "dev", "server": "s", "database": "d",
+             "code_path": str(dev)},
+            {"title": "prod", "server": "s", "database": "d",
+             "code_path": str(prod)}]))
+
+        (dev / "a.txt").write_text("2", "utf-8")
+        (dev / "new.txt").write_text("x", "utf-8")
+        st = rm.act_code_status({})
+        paths = {c["path"]: c["untracked"] for c in st["ref"]["changes"]}
+        self.assertEqual(paths, {"a.txt": False, "new.txt": True})
+        self.assertEqual(st["targets"][0]["compare"]["relation"], "same")
+
+        with self.assertRaises(rm.AppError) as ctx:
+            rm.act_code_commit_push({"files": ["a.txt"], "message": ""})
+        self.assertEqual(ctx.exception.code, "code_no_message")
+        res = rm.act_code_commit_push({"files": ["a.txt"],
+                                       "message": "change a"})
+        self.assertTrue(res["sha"])
+        st = rm.act_code_status({})
+        self.assertEqual([c["path"] for c in st["ref"]["changes"]],
+                         ["new.txt"])  # untracked file not committed
+        target = st["targets"][0]
+        self.assertEqual(target["compare"]["relation"], "behind")
+        self.assertTrue(target["ref_on_branch"])
+
+        (prod / "a.txt").write_text("local edit", "utf-8")
+        with self.assertRaises(rm.AppError) as ctx:
+            rm.act_code_pull({"index": 1})
+        self.assertEqual(ctx.exception.code, "code_target_dirty")
+        rm._git(str(prod), "checkout", "--", "a.txt")
+        res = rm.act_code_pull({"index": 1})
+        self.assertEqual(res["new"], rm.git_info(str(dev))["sha"])
+        self.assertEqual(rm.act_code_status({})["targets"][0]["compare"]
+                         ["relation"], "same")
+
+        rm._git(str(dev), "checkout", "-q", "-b", "feature")
+        (dev / "a.txt").write_text("3", "utf-8")
+        rm.act_code_commit_push({"files": ["a.txt"], "message": "feat"})
+        target = rm.act_code_status({})["targets"][0]
+        self.assertFalse(target["ref_on_branch"])  # not merged into main
+
     def test_unconfigured_env_is_skipped(self) -> None:
         rm.apply_config({"envs": [{"code": "DEV", "title": "Dev",
                                    "root": ""}]})
