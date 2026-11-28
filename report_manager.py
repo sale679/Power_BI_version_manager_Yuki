@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = APP_DIR / "config.json"
@@ -178,6 +178,14 @@ def validate_config(cfg: dict) -> dict:
         "envs": envs,
         "dwh": [normalize_dwh(s) for s in cfg.get("dwh", [])
                 if str(s.get("server", "")).strip()],
+        "schema_compare": {
+            "schemas": ",".join(
+                s.strip() for s in str((cfg.get("schema_compare") or {})
+                                       .get("schemas", "core,mart"))
+                .split(",") if SCHEMA_NAME_RE.match(s.strip())),
+            "ignore": str((cfg.get("schema_compare") or {})
+                          .get("ignore", "")).strip(),
+        },
     }
 
 
@@ -435,14 +443,18 @@ _PS_SQL = (
     "else{$b['Integrated Security']=$true};"
     "$cn=New-Object System.Data.SqlClient.SqlConnection $b.ConnectionString;"
     "$cn.Open();$c=$cn.CreateCommand();$c.CommandText=$p.query;"
-    "$c.CommandTimeout=20;$r=$c.ExecuteReader();$row=@{};"
-    "if($r.Read()){for($i=0;$i -lt $r.FieldCount;$i++){"
+    "$c.CommandTimeout=60;$r=$c.ExecuteReader();"
+    "$rows=New-Object System.Collections.ArrayList;"
+    "while($r.Read()){$row=@{};"
+    "for($i=0;$i -lt $r.FieldCount;$i++){"
     "$v=$r.GetValue($i);"
     "if($v -is [DateTime]){$v=$v.ToString('s')}"
     "elseif($v -is [DBNull]){$v=$null};"
-    "$row[$r.GetName($i)]=$v}};"
-    "$cn.Close();"
-    "ConvertTo-Json -InputObject @{ok=$true;row=$row} -Compress"
+    "$row[$r.GetName($i)]=$v};"
+    "[void]$rows.Add($row);if(-not $p.all){break}};"
+    "$cn.Close();$first=$null;if($rows.Count){$first=$rows[0]};"
+    "ConvertTo-Json -InputObject @{ok=$true;row=$first;rows=$rows}"
+    " -Compress -Depth 5"
     "}catch{"
     "ConvertTo-Json -InputObject @{ok=$false;error=$_.Exception.Message}"
     " -Compress}"
@@ -463,16 +475,21 @@ def normalize_dwh(src: dict) -> dict:
         "password": str(src.get("password", "")),
         "query": str(src.get("query", "")).strip(),
         "stale_hours": stale,
+        "code_path": str(src.get("code_path", "")).strip(),
     }
 
 
-def query_dwh(src: dict) -> dict:
-    """Run the status query of one DWH; {"ok", "row"} or {"ok", "error"}."""
+def query_dwh(src: dict, query: str = "", all_rows: bool = False) -> dict:
+    """Run a query on one DWH: {"ok", "row", "rows"} or {"ok", "error"}.
+
+    Without an explicit query the status query of the source is used.
+    """
     if os.name != "nt":
         return {"ok": False, "error": "Windows only"}
     if not src["server"] or not src["database"]:
         return {"ok": False, "error": "server/database not set"}
-    payload = dict(src, query=src["query"] or DWH_DEFAULT_QUERY)
+    payload = dict(src, query=query or src["query"] or DWH_DEFAULT_QUERY,
+                   all=all_rows)
     try:
         res = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command",
@@ -497,10 +514,14 @@ def _refresh_dwh() -> None:
 
 
 def _dwh_watcher() -> None:
-    """Background loop for the DWH status."""
+    """Background loop for the DWH status and the DWH comparison."""
+    last_compare = 0.0
     while True:
         try:
             _refresh_dwh()
+            if time.time() - last_compare >= COMPARE_SECONDS:
+                last_compare = time.time()
+                run_compare()
         except Exception:  # noqa: BLE001 - keep the loop alive
             log.exception("dwh check failed")
         _DWH_WAKE.wait(DWH_CHECK_SECONDS)
@@ -527,6 +548,221 @@ def dwh_state() -> list[dict]:
             "checked": res.get("checked"),
         })
     return out
+
+
+# ------------------------------------------------------ DWH comparison
+
+COMPARE_SECONDS = 600
+SCHEMA_NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+_COMPARE_STATE: dict = {}
+
+_SCHEMA_QUERY = """
+SELECT s.name AS sch, o.name AS obj,
+       CASE o.type WHEN 'V' THEN 'view' ELSE 'table' END AS typ,
+       (SELECT STRING_AGG(CAST(c.name + ' ' + TYPE_NAME(c.user_type_id)
+          + CASE
+              WHEN TYPE_NAME(c.user_type_id) IN
+                   ('varchar', 'char', 'varbinary', 'binary')
+                THEN '(' + IIF(c.max_length = -1, 'max',
+                               CAST(c.max_length AS varchar(10))) + ')'
+              WHEN TYPE_NAME(c.user_type_id) IN ('nvarchar', 'nchar')
+                THEN '(' + IIF(c.max_length = -1, 'max',
+                               CAST(c.max_length / 2 AS varchar(10))) + ')'
+              WHEN TYPE_NAME(c.user_type_id) IN ('decimal', 'numeric')
+                THEN '(' + CAST(c.precision AS varchar(5)) + ','
+                     + CAST(c.scale AS varchar(5)) + ')'
+              ELSE '' END AS nvarchar(max)), '|')
+          WITHIN GROUP (ORDER BY c.column_id)
+        FROM sys.columns c WHERE c.object_id = o.object_id) AS cols,
+       CONVERT(varchar(64),
+               HASHBYTES('SHA2_256', OBJECT_DEFINITION(o.object_id)),
+               2) AS def_hash
+FROM sys.objects o
+JOIN sys.schemas s ON s.schema_id = o.schema_id
+WHERE o.type IN ('U', 'V') AND s.name IN ({schemas}){ignore}
+"""
+
+
+def compare_settings() -> tuple[list[str], list[str]]:
+    """Schemas to compare and LIKE patterns of objects to skip."""
+    cmp_cfg = CONFIG.get("schema_compare") or {}
+    schemas = [s.strip() for s in
+               str(cmp_cfg.get("schemas", "core,mart")).split(",")
+               if SCHEMA_NAME_RE.match(s.strip())]
+    ignore = [p.strip() for p in str(cmp_cfg.get("ignore", "")).split(",")
+              if p.strip()]
+    return schemas, ignore
+
+
+def schema_snapshot(src: dict) -> dict:
+    """Objects of the compared schemas: "schema.name" -> description."""
+    schemas, ignore = compare_settings()
+    if not schemas:
+        return {"ok": False, "error": "no schemas"}
+    not_like = "".join(
+        " AND o.name NOT LIKE N'" + p.replace("'", "''") + "'"
+        for p in ignore)
+    query = _SCHEMA_QUERY.format(
+        schemas=", ".join(f"N'{s}'" for s in schemas), ignore=not_like)
+    res = query_dwh(src, query, all_rows=True)
+    if not res.get("ok"):
+        return res
+    objects = {}
+    for row in res.get("rows") or []:
+        cols = [c for c in (row.get("cols") or "").split("|") if c]
+        objects[f"{row['sch']}.{row['obj']}"] = {
+            "type": row["typ"], "cols": cols, "def": row.get("def_hash")}
+    return {"ok": True, "objects": objects}
+
+
+def _col_map(cols: list[str]) -> dict[str, str]:
+    """"name type" items -> {name: type}."""
+    out = {}
+    for item in cols:
+        name, _, typ = item.partition(" ")
+        out[name] = typ
+    return out
+
+
+def diff_schemas(ref: dict, other: dict) -> dict:
+    """Differences of two schema snapshots (ref = reference DWH)."""
+    only_ref = sorted(k for k in ref if k not in other)
+    only_other = sorted(k for k in other if k not in ref)
+    columns, definitions = [], []
+    for key in sorted(k for k in ref if k in other):
+        a, b = _col_map(ref[key]["cols"]), _col_map(other[key]["cols"])
+        added = [f"{n} {a[n]}" for n in a if n not in b]
+        removed = [f"{n} {b[n]}" for n in b if n not in a]
+        changed = [f"{n}: {b[n]} → {a[n]}" for n in a
+                   if n in b and a[n] != b[n]]
+        if added or removed or changed:
+            columns.append({"name": key, "type": ref[key]["type"],
+                            "added": added, "removed": removed,
+                            "changed": changed})
+        elif (ref[key]["type"] == "view"
+              and ref[key]["def"] != other[key]["def"]):
+            definitions.append(key)
+
+    def describe(keys: list[str], snap: dict) -> list[dict]:
+        return [{"name": k, "type": snap[k]["type"]} for k in keys]
+
+    total = (len(only_ref) + len(only_other) + len(columns)
+             + len(definitions))
+    return {"only_ref": describe(only_ref, ref),
+            "only_other": describe(only_other, other),
+            "columns": columns, "definitions": definitions,
+            "total": total}
+
+
+def _git(path: str, *args: str) -> str:
+    """Run git in a repository (also on a network share)."""
+    res = subprocess.run(
+        ["git", "-c", "safe.directory=*", "-C", path, *args],
+        capture_output=True, timeout=60,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if res.returncode:
+        raise OSError(res.stderr.decode("utf-8", "replace").strip()
+                      or f"git {' '.join(args)} failed")
+    return res.stdout.decode("utf-8", "replace").strip()
+
+
+def git_info(path: str) -> dict:
+    """Current commit of a working copy."""
+    if not path:
+        return {"ok": False, "error": "no path"}
+    try:
+        line = _git(path, "log", "-1", "--format=%H%x1f%cI%x1f%s%x1f%an")
+        sha, date, subject, author = line.split("\x1f")
+        branch = _git(path, "rev-parse", "--abbrev-ref", "HEAD")
+        dirty = [x for x in _git(path, "status", "--porcelain",
+                                 "--untracked-files=no").splitlines() if x]
+        return {"ok": True, "sha": sha, "date": date, "subject": subject,
+                "author": author, "branch": branch, "dirty": len(dirty)}
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def compare_commits(ref_path: str, ref_sha: str, sha: str) -> dict:
+    """How a commit relates to the reference one (counted in ref repo)."""
+    if sha == ref_sha:
+        return {"relation": "same"}
+    try:
+        _git(ref_path, "cat-file", "-e", sha + "^{commit}")
+    except (OSError, subprocess.SubprocessError):
+        return {"relation": "unknown"}
+    try:
+        behind = int(_git(ref_path, "rev-list", "--count",
+                          f"{sha}..{ref_sha}"))
+        ahead = int(_git(ref_path, "rev-list", "--count",
+                         f"{ref_sha}..{sha}"))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return {"relation": "unknown", "error": str(exc)}
+    return {"relation": "diverged" if behind and ahead else
+            "behind" if behind else "ahead",
+            "behind": behind, "ahead": ahead}
+
+
+def run_compare() -> dict:
+    """Compare every DWH with the first one: structure and code."""
+    sources = list(CONFIG.get("dwh", []))
+    schemas, ignore = compare_settings()
+    result: dict = {"checked": now_iso(), "schemas": schemas,
+                    "ignore": ignore, "pairs": [], "code": []}
+    if len(sources) >= 2:
+        snaps = [schema_snapshot(s) for s in sources]
+        ref = snaps[0]
+        for src, snap in zip(sources[1:], snaps[1:]):
+            pair = {"ref": sources[0]["title"], "other": src["title"]}
+            if not ref.get("ok"):
+                pair["error"] = f"{sources[0]['title']}: {ref.get('error')}"
+            elif not snap.get("ok"):
+                pair["error"] = f"{src['title']}: {snap.get('error')}"
+            else:
+                pair.update(diff_schemas(ref["objects"], snap["objects"]))
+                pair["count_ref"] = len(ref["objects"])
+                pair["count_other"] = len(snap["objects"])
+            result["pairs"].append(pair)
+
+    infos = [dict(git_info(s["code_path"]), title=s["title"],
+                  path=s["code_path"]) if s["code_path"]
+             else {"ok": False, "title": s["title"], "path": "",
+                   "error": "no path"}
+             for s in sources]
+    ref_info = infos[0] if infos else None
+    for info in infos[1:]:
+        if ref_info and ref_info.get("ok") and info.get("ok"):
+            info["compare"] = compare_commits(
+                ref_info["path"], ref_info["sha"], info["sha"])
+    result["code"] = infos
+    _COMPARE_STATE.clear()
+    _COMPARE_STATE.update(result)
+    return result
+
+
+def compare_summary() -> dict:
+    """Short result of the last comparison for the header."""
+    if not _COMPARE_STATE:
+        return {"checked": None}
+    pairs = _COMPARE_STATE.get("pairs", [])
+    code = _COMPARE_STATE.get("code", [])
+    rel = [c.get("compare", {}).get("relation") for c in code[1:]
+           if c.get("compare")]
+    return {
+        "checked": _COMPARE_STATE.get("checked"),
+        "schema_diffs": sum(p.get("total", 0) for p in pairs),
+        "schema_errors": sum(1 for p in pairs if p.get("error")),
+        "code_mismatch": sum(1 for r in rel if r != "same"),
+        "code_known": len(rel),
+        "dirty": sum(c.get("dirty", 0) for c in code if c.get("ok")),
+    }
+
+
+def act_compare_dwh(body: dict) -> dict:
+    """Run the comparison now (or return the last one)."""
+    if body.get("cached") and _COMPARE_STATE:
+        return dict(_COMPARE_STATE)
+    with LOCK:
+        return run_compare()
 
 
 # ------------------------------------------------------------ scanning
@@ -696,6 +932,7 @@ def build_state() -> dict:
             "version": __version__,
             "repo_url": CONFIG.get("repo_url", ""),
             "dwh": dwh_state(),
+            "compare": compare_summary(),
         }
 
 
@@ -1246,6 +1483,7 @@ ACTIONS = {
     "test_path": act_test_path,
     "test_dwh": act_test_dwh,
     "refresh_dwh": act_refresh_dwh,
+    "compare_dwh": act_compare_dwh,
 }
 
 

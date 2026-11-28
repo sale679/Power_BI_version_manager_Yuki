@@ -181,6 +181,52 @@ class ReportManagerTest(unittest.TestCase):
         with self.assertRaises(rm.AppError):
             rm.normalize_dwh({"server": "s", "stale_hours": "x"})
 
+    def test_diff_schemas(self) -> None:
+        ref = {
+            "core.a": {"type": "table", "cols": ["id int", "x decimal(18,6)"],
+                       "def": None},
+            "mart.v": {"type": "view", "cols": ["id int"], "def": "AA"},
+            "mart.new": {"type": "view", "cols": ["id int"], "def": "BB"},
+        }
+        other = {
+            "core.a": {"type": "table", "cols": ["id bigint"], "def": None},
+            "mart.v": {"type": "view", "cols": ["id int"], "def": "CC"},
+            "mart.old": {"type": "view", "cols": ["id int"], "def": "DD"},
+        }
+        d = rm.diff_schemas(ref, other)
+        self.assertEqual([x["name"] for x in d["only_ref"]], ["mart.new"])
+        self.assertEqual([x["name"] for x in d["only_other"]], ["mart.old"])
+        self.assertEqual(d["columns"][0]["added"], ["x decimal(18,6)"])
+        self.assertEqual(d["columns"][0]["changed"], ["id: bigint → int"])
+        self.assertEqual(d["definitions"], ["mart.v"])
+        self.assertEqual(d["total"], 4)
+
+    @unittest.skipUnless(shutil.which("git"), "git not installed")
+    def test_git_compare(self) -> None:
+        repo = self.base / "repo"
+        repo.mkdir()
+
+        def git(*args: str) -> str:
+            return rm._git(str(repo), "-c", "user.name=t",
+                           "-c", "user.email=t@t", *args)
+
+        rm._git(str(repo), "init", "-q")
+        (repo / "f.txt").write_text("1", "utf-8")
+        git("add", "f.txt")
+        git("commit", "-q", "-m", "one")
+        first = git("rev-parse", "HEAD")
+        (repo / "f.txt").write_text("2", "utf-8")
+        git("commit", "-q", "-am", "two")
+        info = rm.git_info(str(repo))
+        self.assertTrue(info["ok"])
+        self.assertEqual(info["subject"], "two")
+        rel = rm.compare_commits(str(repo), info["sha"], first)
+        self.assertEqual(rel["relation"], "behind")
+        self.assertEqual(rel["behind"], 1)
+        self.assertEqual(
+            rm.compare_commits(str(repo), info["sha"], "f" * 40)["relation"],
+            "unknown")
+
     def test_unconfigured_env_is_skipped(self) -> None:
         rm.apply_config({"envs": [{"code": "DEV", "title": "Dev",
                                    "root": ""}]})

@@ -632,9 +632,28 @@ function ago(iso) {
   const d = Math.floor(h / 24);
   return `${d} дн ${h % 24} ч назад`;
 }
+function compareChip() {
+  const c = S.compare || {};
+  if ((S.dwh || []).length < 2) return "";
+  let cls = "s-wait", txt = "проверяю…";
+  if (c.checked) {
+    const n = (c.schema_diffs || 0) + (c.code_mismatch || 0);
+    if (c.schema_errors) { cls = "s-bad"; txt = "ошибка сверки"; }
+    else if (n) { cls = "s-warn"; txt = `${n} ${plural(n, "расхождение", "расхождения", "расхождений")}`; }
+    else { cls = "s-ok"; txt = "совпадает"; }
+  }
+  return `<button class="dwh ${cls}" data-act="compare" title="Сверка структуры и версии кода DWH — нажмите для подробностей">
+    <span class="lamp"></span><span class="txt"><span class="nm">Сверка DWH</span><span class="ago">${esc(txt)}</span></span></button>`;
+}
+function plural(n, one, few, many) {
+  const a = n % 10, b = n % 100;
+  if (a === 1 && b !== 11) return one;
+  if (a >= 2 && a <= 4 && (b < 12 || b > 14)) return few;
+  return many;
+}
 function renderDwh() {
   const list = S.dwh || [];
-  $("#dwh").innerHTML = list.map(d => {
+  $("#dwh").innerHTML = compareChip() + list.map(d => {
     let cls, title, txt;
     if (d.pending) {
       cls = "s-wait"; title = "Проверяю…"; txt = "проверяю…";
@@ -661,6 +680,69 @@ function renderDwh() {
     return `<button class="dwh ${cls}" data-act="dwhrefresh" title="${esc(title)}"><span class="lamp"></span>
       <span class="txt"><span class="nm">${esc(d.title)}</span>${txt}${extra ? `<span class="ago">${esc(extra)}</span>` : ""}</span></button>`;
   }).join("");
+}
+
+/* ---------- DWH comparison ---------- */
+async function compareModal(fresh) {
+  openModal(`<h3>Сверка DWH</h3><p class="lead">Загружаю…</p>`, true);
+  let r;
+  try { r = await api("compare_dwh", { cached: !fresh }); }
+  catch (e) { closeModal(); if (!e.silent) toast(errText(e), true); return; }
+  const tag = t => `<span class="pill" style="padding:0 7px">${t === "view" ? "вью" : "таблица"}</span>`;
+  const list = (items, empty) => items.length
+    ? `<div style="columns:2;column-gap:24px;font-size:13px">${items.map(x => `<div style="break-inside:avoid;padding:2px 0">${tag(x.type)} ${esc(x.name)}</div>`).join("")}</div>`
+    : `<div class="muted">${empty}</div>`;
+
+  const code = r.code || [];
+  const ref = code[0];
+  const relText = c => {
+    if (!c) return "";
+    if (c.relation === "same") return `<span class="b-ok">● тот же коммит, что ${esc(ref.title)}</span>`;
+    if (c.relation === "behind") return `<span class="b-old">● отстаёт от ${esc(ref.title)} на ${c.behind} ${plural(c.behind, "коммит", "коммита", "коммитов")}</span>`;
+    if (c.relation === "ahead") return `<span class="b-changed">● впереди ${esc(ref.title)} на ${c.ahead} ${plural(c.ahead, "коммит", "коммита", "коммитов")}</span>`;
+    if (c.relation === "diverged") return `<span class="b-missing">● разошлись: −${c.behind} / +${c.ahead} коммитов</span>`;
+    return `<span class="muted">● коммита нет в репозитории ${esc(ref.title)} — сделайте там git fetch</span>`;
+  };
+  const codeHtml = code.length ? `<table class="codes" style="width:100%">${code.map((c, k) => `<tr>
+      <td style="font-family:inherit;font-weight:650;padding:8px 14px 8px 0">${esc(c.title)}${k === 0 ? ' <span class="muted">(эталон)</span>' : ""}</td>
+      <td style="font-family:inherit;padding:8px 0">${c.ok
+        ? `<b style="font-family:Consolas,monospace">${esc(c.sha.slice(0, 8))}</b> · ветка <b>${esc(c.branch)}</b> · ${fmtDate(c.date)}<br>
+           <span class="muted">${esc(c.subject)} — ${esc(c.author)}</span>
+           ${c.dirty ? `<br><span class="b-old">● незакоммиченных файлов: ${c.dirty}</span>` : ""}
+           ${k > 0 ? `<br>${relText(c.compare)}` : ""}`
+        : c.error === "no path"
+          ? `<span class="muted">папка с кодом не указана — «Настройки» → «Обновление DWH» → «Папка с кодом»</span>`
+          : `<span class="b-missing">● ${esc(c.error)}</span><br><span class="muted">${esc(c.path)}</span>`}</td></tr>`).join("")}</table>`
+    : `<div class="muted">Базы не настроены.</div>`;
+
+  const pairsHtml = (r.pairs || []).map(p => {
+    if (p.error) return `<div class="result err">${esc(p.ref)} ↔ ${esc(p.other)}: ${esc(p.error)}</div>`;
+    const colRows = p.columns.map(c => `<div style="padding:6px 0;border-bottom:1px solid var(--line)">${tag(c.type)} <b>${esc(c.name)}</b>
+        ${c.added.length ? `<div style="font-size:12.5px"><span class="b-ok">+ только в ${esc(p.ref)}:</span> ${esc(c.added.join(", "))}</div>` : ""}
+        ${c.removed.length ? `<div style="font-size:12.5px"><span class="b-missing">− только в ${esc(p.other)}:</span> ${esc(c.removed.join(", "))}</div>` : ""}
+        ${c.changed.length ? `<div style="font-size:12.5px"><span class="b-old">≠ тип (${esc(p.other)} → ${esc(p.ref)}):</span> ${esc(c.changed.join("; "))}</div>` : ""}
+      </div>`).join("");
+    return `<div class="envcard">
+      <div class="top"><b>${esc(p.ref)} ↔ ${esc(p.other)}</b><div class="grow"></div>
+        <span class="muted">объектов: ${p.count_ref} / ${p.count_other}</span></div>
+      ${p.total ? "" : `<div class="b-ok">● Структура совпадает</div>`}
+      ${p.only_ref.length ? `<h4>Есть в ${esc(p.ref)}, нет в ${esc(p.other)} — ${p.only_ref.length}</h4>${list(p.only_ref, "")}` : ""}
+      ${p.only_other.length ? `<h4>Есть в ${esc(p.other)}, нет в ${esc(p.ref)} — ${p.only_other.length}</h4>${list(p.only_other, "")}` : ""}
+      ${p.columns.length ? `<h4>Отличаются колонки — ${p.columns.length}</h4>${colRows}` : ""}
+      ${p.definitions.length ? `<h4>Колонки те же, но текст вью другой — ${p.definitions.length}</h4>
+        <div class="muted" style="margin-bottom:6px">логика расчёта могла поменяться — цифры в отчётах могут отличаться</div>
+        ${list(p.definitions.map(n => ({ name: n, type: "view" })), "")}` : ""}
+    </div>`;
+  }).join("") || `<div class="muted">Для сверки структуры нужны минимум две базы в «Настройках» → «Обновление DWH».</div>`;
+
+  openModal(`<h3>Сверка DWH</h3>
+    <p class="lead">Первая база в настройках — эталон, остальные сравниваются с ней. Проверено ${fmtDate(r.checked)}; в фоне — раз в 10 минут.</p>
+    <h4>Версия кода</h4>${codeHtml}
+    <h4>Структура базы — схемы ${esc((r.schemas || []).join(", "))}${r.ignore && r.ignore.length ? ` <span class="muted">(без ${esc(r.ignore.join(", "))})</span>` : ""}</h4>
+    ${pairsHtml}
+    <div class="foot"><button class="btn" id="kNo">Закрыть</button><button class="btn primary" id="kGo">Сверить сейчас</button></div>`, true);
+  $("#kNo").onclick = closeModal;
+  $("#kGo").onclick = async () => { await compareModal(true); load(); };
 }
 
 /* ---------- report picker ---------- */
@@ -897,6 +979,7 @@ function readSettingsForm() {
   CFG.archive_root = $("#sArch").value;
   CFG.archive_keep = $("#sKeep").value;
   CFG.repo_url = $("#sRepo").value;
+  CFG.schema_compare = { schemas: $("#sCmpSchemas").value, ignore: $("#sCmpIgnore").value };
   document.querySelectorAll("[data-ef]").forEach(el => {
     const env = CFG.envs[+el.dataset.ei];
     env[el.dataset.ef] = el.type === "checkbox" ? el.checked : el.value;
@@ -982,12 +1065,19 @@ function drawSettings() {
           style="width:100%;border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:8px;padding:6px 9px;font:inherit"></div>
         <div class="c6" style="display:flex;align-items:flex-end;justify-content:flex-end">
           <button class="btn sm" data-sact="dwhtest" data-ei="${k}">${ICON.check}Проверить</button></div>
+        <div class="c12"><span class="flabel">Папка с кодом DWH (git), необязательно — для сверки версии кода</span>
+          <input type="text" data-di="${k}" data-df="code_path" value="${esc(d.code_path || "")}" placeholder="C:\\DWH  или  \\\\server\\share\\DWH"></div>
         <div class="c12"><span class="flabel">Запрос (необязательно) — одна строка с колонкой last_update; errors и running — по желанию</span>
           <textarea data-di="${k}" data-df="query" rows="2" style="width:100%;font:12px Consolas,monospace" placeholder="пусто — из raw.etl_log: последняя успешная загрузка, ошибки и идущие шаги последнего прогона">${esc(d.query || "")}</textarea></div>
       </div>
       <div class="testres" id="dr${k}"></div>
     </div>`).join("")}
     <button class="btn sm" data-sact="dwhadd">+ Добавить базу</button>
+    <div class="fgrid" style="margin-top:12px">
+      <div class="c12 muted" style="margin-bottom:-4px">Сверка DWH: первая база — эталон, остальные сравниваются с ней по структуре (таблицы, вью, колонки) и по версии кода.</div>
+      <div class="c4"><span class="flabel">Схемы для сверки структуры</span><input type="text" id="sCmpSchemas" value="${esc((CFG.schema_compare || {}).schemas || "core,mart")}" placeholder="core,mart"></div>
+      <div class="c8"><span class="flabel">Не сверять объекты (шаблоны LIKE через запятую)</span><input type="text" id="sCmpIgnore" value="${esc((CFG.schema_compare || {}).ignore || "")}" placeholder="%[_]bak[_]%"></div>
+    </div>
     <div class="muted" style="margin-top:14px">Этот компьютер: ${esc(INFO.computer)} · ${esc(INFO.user)} · IP ${esc(INFO.ips.join(", ") || "—")} · приложение ${esc(INFO.version)} в ${esc(INFO.app_dir)}</div>
     <div class="foot"><button class="btn" id="sNo">Отмена</button><button class="btn primary" id="sYes">Сохранить</button></div>`, true);
   $("#sNo").onclick = closeModal;
@@ -1144,6 +1234,7 @@ document.addEventListener("click", async ev => {
     if (act === "fix") return fixModal(r, e);
     if (act === "history") return historyModal(r);
     if (act === "settings") return settingsModal();
+    if (act === "compare") return compareModal(false);
     if (act === "dwhrefresh") {
       b.classList.add("s-wait");
       const res = await api("refresh_dwh", {});
@@ -1223,6 +1314,7 @@ load().then(() => {
   // Deep links: #copy=<id>, #history=<id>, #settings
   const m = location.hash.match(/^#(copy|history)=(.+)$/);
   if (m && S) (m[1] === "copy" ? copyModal : historyModal)(decodeURIComponent(m[2]));
+  if (location.hash === "#compare") compareModal(true);
   if (location.hash.startsWith("#settings")) {
     settingsModal().then(() => {
       const n = location.hash.match(/howto=(\d+)/);
