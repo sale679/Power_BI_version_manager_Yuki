@@ -1,0 +1,1105 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Версии отчётов</title>
+<style>
+:root {
+  --bg: #f4f5f9;
+  --panel: #ffffff;
+  --panel-2: #f8f9fc;
+  --line: #e4e7ef;
+  --text: #1c2030;
+  --muted: #6b7286;
+  --faint: #a3a9b8;
+  --shadow: 0 1px 2px rgba(20, 24, 40, .05), 0 8px 24px rgba(20, 24, 40, .06);
+  --ok: #16a34a;      --ok-bg: #e8f7ee;
+  --old: #d97706;     --old-bg: #fdf3e2;
+  --chg: #6d4aff;     --chg-bg: #efebff;
+  --new: #64748b;     --new-bg: #eef1f5;
+  --bad: #dc2626;     --bad-bg: #fdeaea;
+  --go: #2f9e6e;
+  --accent: #8bc34f;
+  --code-bg: #f1f3f8;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #11131a;
+    --panel: #1a1d27;
+    --panel-2: #20242f;
+    --line: #2c3140;
+    --text: #e8eaf1;
+    --muted: #9aa1b4;
+    --faint: #687086;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 8px 24px rgba(0, 0, 0, .25);
+    --ok-bg: #12301f;  --old-bg: #33260e;  --chg-bg: #261f4a;
+    --new-bg: #242a35; --bad-bg: #3a1717;  --code-bg: #12141b;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+}
+button { font: inherit; color: inherit; cursor: pointer; }
+.wrap { max-width: 1500px; margin: 0 auto; padding: 22px 24px 60px; }
+
+/* header */
+header { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; flex-wrap: wrap; }
+.logo {
+  width: 42px; height: 42px; border-radius: 12px; flex: none;
+  background: linear-gradient(135deg, #8bc34f, #2f9e6e);
+  display: grid; place-items: center; color: #fff; box-shadow: var(--shadow);
+}
+h1 { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: -.01em; }
+.sub { color: var(--muted); font-size: 13px; }
+.grow { flex: 1; }
+.search {
+  height: 36px; width: 220px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--panel); color: var(--text); padding: 0 12px; outline: none;
+}
+.search:focus { border-color: var(--accent); }
+.btn {
+  height: 36px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--line);
+  background: var(--panel); display: inline-flex; align-items: center; gap: 7px;
+  white-space: nowrap;
+}
+.btn:hover { border-color: var(--faint); }
+.btn.primary { background: var(--go); border-color: var(--go); color: #fff; }
+.btn.primary:hover { filter: brightness(.94); }
+.btn.danger { color: var(--bad); }
+.btn[disabled] { opacity: .45; cursor: default; }
+.btn.sm { height: 28px; padding: 0 10px; border-radius: 8px; font-size: 12.5px; }
+
+/* summary + report filter */
+.summary { display: flex; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; align-items: center; }
+.chip-filter {
+  border: 1px solid var(--line); background: var(--panel); border-radius: 999px;
+  padding: 5px 12px; font-size: 13px; color: var(--muted);
+}
+.chip-filter.on { border-color: var(--text); color: var(--text); font-weight: 600; }
+.picker { position: relative; }
+.pop {
+  position: absolute; top: calc(100% + 6px); left: 0; z-index: 12; width: 300px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, .18); padding: 10px; display: none;
+}
+.pop.show { display: block; }
+.pop input[type=text] { width: 100%; margin-bottom: 8px; }
+.pop .list { max-height: 320px; overflow: auto; }
+.pop label { display: flex; gap: 8px; align-items: center; padding: 5px 6px; border-radius: 7px; cursor: pointer; font-size: 13.5px; }
+.pop label:hover { background: var(--panel-2); }
+.pop input[type=checkbox] { accent-color: var(--go); width: 15px; height: 15px; }
+.pop .row { display: flex; gap: 6px; margin-top: 8px; }
+.legend { display: flex; gap: 14px; color: var(--muted); font-size: 12.5px; margin-left: auto; flex-wrap: wrap; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+
+/* grid */
+.board { background: var(--panel); border-radius: 16px; box-shadow: var(--shadow); overflow-x: auto; }
+.grid {
+  display: grid; min-width: calc(250px + var(--envs) * 205px);
+  grid-template-columns: minmax(230px, 1.05fr) repeat(var(--envs), minmax(200px, 1fr));
+}
+.hcell {
+  position: sticky; top: 0; z-index: 2; background: var(--panel);
+  padding: 14px 14px 12px; border-bottom: 1px solid var(--line);
+}
+.hcell .code {
+  display: inline-flex; align-items: center; gap: 7px; font-weight: 700;
+  font-size: 12px; letter-spacing: .06em;
+}
+.hcell .code i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.hcell .t { font-size: 13px; color: var(--muted); margin-top: 2px; }
+.hcell .srv { font-size: 12px; color: var(--faint); display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+.hcell .warnline { font-size: 12px; color: var(--bad); margin-top: 2px; }
+.link { background: none; border: 0; padding: 0; color: var(--muted); text-decoration: underline dotted; }
+.link:hover { color: var(--text); }
+
+.rcell { padding: 14px; border-bottom: 1px solid var(--line); }
+.rname { font-size: 15.5px; font-weight: 650; display: flex; gap: 6px; align-items: center; }
+.rname .edit { opacity: 0; transition: opacity .15s; }
+.rcell:hover .rname .edit { opacity: 1; }
+.rmeta { color: var(--muted); font-size: 12.5px; margin: 3px 0 10px; }
+.ractions { display: flex; gap: 6px; flex-wrap: wrap; }
+
+.cell { padding: 10px 14px 12px; border-bottom: 1px solid var(--line); border-left: 1px solid var(--line); }
+.inst { border-radius: 12px; padding: 10px 11px; background: var(--panel-2); height: 100%; }
+.inst.st-ok { background: var(--ok-bg); }
+.inst.st-old { background: var(--old-bg); }
+.inst.st-changed { background: var(--chg-bg); }
+.inst.st-new { background: var(--new-bg); }
+.inst.st-missing { background: var(--bad-bg); }
+.inst.empty {
+  background: none; border: 1px dashed var(--line); color: var(--faint);
+  display: grid; place-items: center; min-height: 92px; font-size: 13px;
+}
+.ver { font-size: 20px; font-weight: 700; letter-spacing: -.01em; }
+.ver.none { font-size: 15px; font-weight: 600; color: var(--muted); }
+.badge { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; }
+.b-ok { color: var(--ok); } .b-old { color: var(--old); } .b-changed { color: var(--chg); }
+.b-new { color: var(--new); } .b-missing { color: var(--bad); }
+.meta { color: var(--muted); font-size: 12px; margin-top: 3px; word-break: break-word; }
+.pills { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; align-items: center; }
+.pill {
+  border: 1px solid var(--line); background: var(--panel); border-radius: 999px;
+  padding: 1px 9px; font-size: 12px; display: inline-flex; gap: 5px; align-items: center;
+}
+.pill.srv-ok { color: var(--ok); }
+.pill.srv-bad { color: #fff; background: var(--bad); border-color: var(--bad); font-weight: 600; }
+.pill.open { color: var(--old); border-color: currentColor; }
+.pill.warn { color: var(--old); }
+button.pill:hover { border-color: var(--faint); }
+.tools { display: flex; gap: 4px; margin-top: 8px; flex-wrap: wrap; }
+.ibtn {
+  height: 26px; min-width: 26px; padding: 0 7px; border-radius: 7px; border: 1px solid var(--line);
+  background: var(--panel); display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  font-size: 12px; color: var(--muted);
+}
+.ibtn:hover { color: var(--text); border-color: var(--faint); }
+.ibtn.hl { color: #fff; background: var(--chg); border-color: var(--chg); }
+.ibtn.hl:hover { color: #fff; filter: brightness(1.08); }
+.ibtn.go { color: #fff; background: var(--go); border-color: var(--go); }
+.prodline { font-size: 12px; margin-top: 7px; padding-top: 7px; border-top: 1px dashed var(--line); color: var(--muted); }
+.prodline b { color: var(--text); }
+svg.i { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+
+/* unassigned */
+h2 { font-size: 15px; margin: 28px 0 10px; font-weight: 650; display: flex; align-items: center; gap: 10px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 10px; }
+.card { background: var(--panel); border-radius: 12px; box-shadow: var(--shadow); padding: 12px 14px; }
+.card .p { font-size: 13px; word-break: break-word; margin: 4px 0 10px; }
+select, input[type=text], input[type=number], textarea {
+  border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 8px;
+  padding: 6px 9px; font: inherit; outline: none;
+}
+select:focus, input:focus, textarea:focus { border-color: var(--accent); }
+input[disabled] { opacity: .6; }
+.envtag {
+  display: inline-block; font-size: 11px; font-weight: 700; letter-spacing: .05em; color: #fff;
+  border-radius: 6px; padding: 1px 7px;
+}
+
+/* modal */
+.veil {
+  position: fixed; inset: 0; background: rgba(10, 12, 20, .45); display: none;
+  align-items: center; justify-content: center; z-index: 20; padding: 16px;
+}
+.veil.show { display: flex; }
+.modal {
+  background: var(--panel); border-radius: 18px; width: 560px; max-width: 100%;
+  max-height: 92vh; overflow: auto; box-shadow: 0 30px 80px rgba(0, 0, 0, .3); padding: 22px 24px;
+}
+.modal.wide { width: 900px; }
+.modal h3 { margin: 0 0 4px; font-size: 18px; }
+.modal h4 { margin: 18px 0 8px; font-size: 14px; }
+.modal .lead { color: var(--muted); margin: 0 0 16px; font-size: 13px; }
+.field { margin-bottom: 14px; }
+.field label, .flabel { display: block; font-size: 12.5px; color: var(--muted); margin-bottom: 5px; }
+.field input[type=text], .field textarea, .field select { width: 100%; }
+.verbox { display: flex; gap: 8px; align-items: center; }
+.verbox input { width: 120px !important; font-size: 18px; font-weight: 700; }
+.foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; align-items: center; }
+.field label.tgt, .tgt {
+  display: grid; grid-template-columns: 22px 1fr; gap: 10px; align-items: start;
+  border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; cursor: pointer;
+}
+.tgt.on { border-color: var(--go); background: var(--ok-bg); }
+.tgt input { margin-top: 3px; width: 16px; height: 16px; accent-color: var(--go); }
+.tgt .line1 { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.tgt .note { color: var(--muted); font-size: 12px; margin-top: 3px; }
+.tgt .rec { font-size: 11px; font-weight: 700; color: var(--go); border: 1px solid var(--go); border-radius: 999px; padding: 0 7px; }
+.arrow { color: var(--faint); }
+.result { border-radius: 10px; padding: 9px 12px; margin-bottom: 6px; font-size: 13px; word-break: break-word; }
+.result.ok { background: var(--ok-bg); } .result.err { background: var(--bad-bg); }
+.alert { background: var(--old-bg); border-radius: 10px; padding: 9px 12px; font-size: 13px; margin-bottom: 12px; }
+.alert.info { background: var(--chg-bg); }
+
+/* settings */
+.envcard { border: 1px solid var(--line); border-radius: 14px; padding: 14px; margin-bottom: 10px; }
+.envcard .top { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
+.envcard .top .grow { flex: 1; }
+.fgrid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 10px 12px; }
+.fgrid > div { min-width: 0; }
+.fgrid input[type=text], .fgrid select { width: 100%; }
+.c2 { grid-column: span 2; } .c3 { grid-column: span 3; } .c4 { grid-column: span 4; }
+.c5 { grid-column: span 5; } .c6 { grid-column: span 6; } .c8 { grid-column: span 8; } .c12 { grid-column: span 12; }
+.check { display: flex; gap: 8px; align-items: center; font-size: 13px; cursor: pointer; }
+.check input { accent-color: var(--go); width: 15px; height: 15px; }
+.testres { font-size: 12.5px; margin-top: 6px; }
+.testres.ok { color: var(--ok); } .testres.err { color: var(--bad); }
+.howto { border-top: 1px dashed var(--line); margin-top: 12px; padding-top: 10px; }
+.step { display: grid; grid-template-columns: 26px 1fr; gap: 10px; margin: 12px 0; }
+.step .n {
+  width: 24px; height: 24px; border-radius: 50%; background: var(--go); color: #fff;
+  display: grid; place-items: center; font-size: 12px; font-weight: 700;
+}
+.step p { margin: 2px 0 6px; font-size: 13px; }
+.cblock {
+  position: relative; background: var(--code-bg); border: 1px solid var(--line); border-radius: 10px;
+  padding: 10px 12px; font: 12.5px/1.5 Consolas, "Cascadia Mono", monospace; white-space: pre-wrap; word-break: break-all;
+}
+.cblock .cp { position: absolute; top: 6px; right: 6px; }
+.muted { color: var(--muted); font-size: 12.5px; }
+table.codes { border-collapse: collapse; font-size: 12.5px; margin-top: 6px; }
+table.codes td { padding: 3px 10px 3px 0; vertical-align: top; }
+table.codes td:first-child { font-family: Consolas, monospace; white-space: nowrap; }
+
+/* drawer */
+.drawer {
+  position: fixed; top: 0; right: 0; bottom: 0; width: 420px; max-width: 100%; background: var(--panel);
+  box-shadow: -20px 0 60px rgba(0, 0, 0, .18); transform: translateX(105%); transition: transform .22s;
+  z-index: 15; display: flex; flex-direction: column;
+}
+.drawer.show { transform: none; }
+.drawer .dh { display: flex; align-items: center; padding: 18px 20px; border-bottom: 1px solid var(--line); }
+.drawer .dh h3 { margin: 0; flex: 1; font-size: 17px; }
+.drawer .db { overflow: auto; padding: 8px 20px 20px; }
+.jrow { padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+.jrow .jt { color: var(--faint); font-size: 12px; }
+.jrow .jc { color: var(--muted); font-size: 12px; word-break: break-word; }
+
+.toast {
+  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%) translateY(20px); opacity: 0;
+  background: #1c2030; color: #fff; padding: 11px 18px; border-radius: 12px; z-index: 30;
+  box-shadow: var(--shadow); transition: all .2s; max-width: 80vw; font-size: 13.5px; white-space: pre-line;
+  pointer-events: none;
+}
+.toast.show { opacity: 1; transform: translateX(-50%); }
+.toast.err { background: var(--bad); }
+.empty-note { padding: 40px; text-align: center; color: var(--muted); }
+.spin { animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="logo">
+      <svg class="i" viewBox="0 0 24 24" style="width:22px;height:22px"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
+    </div>
+    <div>
+      <h1>Версии отчётов</h1>
+      <div class="sub">Power BI · где какая версия лежит и куда её отправить</div>
+    </div>
+    <div class="grow"></div>
+    <input class="search" id="q" placeholder="Поиск отчёта…">
+    <button class="btn" id="btnRefresh" title="Обновить">
+      <svg class="i" id="refIcon" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 4v5h-5"/></svg>
+    </button>
+    <button class="btn" id="btnJournal">
+      <svg class="i" viewBox="0 0 24 24"><path d="M12 8v4l3 2M3 12a9 9 0 1 0 9-9 9 9 0 0 0-7 3.4M3 4v4h4"/></svg>Журнал
+    </button>
+    <button class="btn" id="btnArchive" title="Открыть архив прежних копий">
+      <svg class="i" viewBox="0 0 24 24"><path d="M3 7h18v13H3zM3 7l2-4h14l2 4M10 12h4"/></svg>Архив
+    </button>
+    <button class="btn" id="btnSettings">
+      <svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>Настройки
+    </button>
+    <button class="btn danger" id="btnQuit" title="Остановить приложение">
+      <svg class="i" viewBox="0 0 24 24"><path d="M12 3v9M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>
+    </button>
+  </header>
+
+  <div class="alert info" id="setup" style="display:none;margin-bottom:14px">
+    Папки сред ещё не указаны. Откройте <button class="link" id="setupBtn"><b>Настройки</b></button>
+    и задайте, где лежат отчёты в каждой среде (разработка, тест, прод).
+  </div>
+
+  <div class="summary">
+    <div class="picker">
+      <button class="chip-filter" id="pickBtn">
+        <svg class="i" viewBox="0 0 24 24" style="width:13px;height:13px;vertical-align:-2px"><path d="M3 5h18l-7 8v6l-4 2v-8z"/></svg>
+        <span id="pickLabel">Отчёты: все</span>
+      </button>
+      <div class="pop" id="pickPop">
+        <input type="text" id="pickQ" placeholder="Найти…">
+        <div class="list" id="pickList"></div>
+        <div class="row">
+          <button class="btn sm" id="pickAll">Все</button>
+          <button class="btn sm" id="pickNone">Ни одного</button>
+          <div class="grow"></div>
+          <button class="btn sm primary" id="pickClose">Готово</button>
+        </div>
+      </div>
+    </div>
+    <button class="chip-filter on" data-f="all">Все <b id="cntAll"></b></button>
+    <button class="chip-filter" data-f="attn">Требуют внимания <b id="cntAttn"></b></button>
+    <div class="legend">
+      <span><i class="dot" style="background:var(--ok)"></i>Актуальная</span>
+      <span><i class="dot" style="background:var(--old)"></i>Устарела</span>
+      <span><i class="dot" style="background:var(--chg)"></i>Изменён, версия не зафиксирована</span>
+      <span><i class="dot" style="background:var(--new)"></i>Без версии</span>
+      <span><i class="dot" style="background:var(--bad)"></i>Ошибка</span>
+    </div>
+  </div>
+
+  <div class="alert" id="hint" style="display:none;margin-bottom:14px">
+    Версий пока нет. Начните с первой среды: закройте отчёт в Power BI Desktop и нажмите «Зафиксировать» —
+    папка переименуется в «pbip Отчёт v1.0», а приложение предложит, куда её скопировать.
+    Если копии в разных средах совпадают побайтово, после фиксации они сразу покажут ту же версию.
+  </div>
+  <div class="board"><div class="grid" id="grid"><div class="empty-note">Загрузка…</div></div></div>
+
+  <div id="unassignedBox"></div>
+  <div class="muted" style="margin-top:24px;text-align:center" id="footer"></div>
+</div>
+
+<div class="drawer" id="drawer">
+  <div class="dh"><h3>Журнал действий</h3><button class="btn sm" id="btnCloseJ">Закрыть</button></div>
+  <div class="db" id="journal"></div>
+</div>
+
+<div class="veil" id="veil"><div class="modal" id="modal"></div></div>
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+const PALETTE = ["#6d4aff", "#e8930c", "#0ea5a4", "#e11d48", "#2563eb", "#9333ea", "#65a30d", "#db2777"];
+const ST_TEXT = {
+  ok: "Актуальная", old: "Устарела", changed: "Изменён", new: "Без версии", missing: "Папка не найдена"
+};
+const KIND_TEXT = {
+  local: "Папка на этом компьютере",
+  network: "Папка на другом сервере (по сети)",
+  manual: "Ручной перенос (готовлю пакет, переношу сам)"
+};
+const ERR = {
+  report_not_found: "Отчёт не найден в журнале версий.",
+  env_not_found: "Неизвестная среда.",
+  env_not_configured: p => `У среды ${p.env} не указана папка — откройте «Настройки».`,
+  no_instance: "В этой среде отчёта нет.",
+  folder_missing: p => `Папка не найдена: ${p.path}`,
+  report_open: p => `Отчёт открыт в Power BI Desktop. Закройте его и повторите.\n${p.path}`,
+  target_exists: p => `Папка уже существует: ${p.path}`,
+  rename_failed: p => `Не удалось переименовать папку — скорее всего, она открыта в Desktop или Проводнике.\n${p.detail}`,
+  nonstandard_folder: p => `В папке лежат посторонние файлы, перекладывать не стал: ${p.path}`,
+  bad_version: p => `Номер версии «${p.version}» — нужен формат 1.0 или 1.2.3.`,
+  version_exists: p => `Версия v${p.version} уже есть с другим содержимым. Укажите другой номер.`,
+  source_not_versioned: "У этой копии нет зафиксированной версии. Сначала нажмите «Зафиксировать».",
+  verify_failed: p => `Копия в ${p.env} не совпала с оригиналом — копирование отменено, старая версия не тронута.`,
+  copy_failed: p => `Не удалось скопировать в ${p.env}: ${p.detail}`,
+  archive_failed: p => `Не удалось убрать прежнюю копию в архив — копирование остановлено.\n${p.detail}`,
+  replace_failed: p => `Не удалось положить новую копию: ${p.detail}. Прежняя версия возвращена.`,
+  bad_server: "Неверное имя сервера.",
+  no_server_param: "В модели нет параметра сервера (имя параметра — в «Настройках»).",
+  bad_name: "Пустое название.",
+  report_has_copies: "У отчёта есть копии — сначала отвяжите их.",
+  path_unreachable: p => `Папка недоступна: ${p.path}${p.detail ? "\n" + p.detail : ""}`,
+  cfg_no_envs: "Нужна хотя бы одна среда.",
+  cfg_bad_code: p => `Код среды «${p.code}»: только латинские буквы, цифры и _, до 12 символов.`,
+  cfg_dup_code: p => `Код среды ${p.code} повторяется.`,
+  cfg_no_title: p => `У среды ${p.code} нет названия.`,
+  cfg_bad_kind: p => `У среды ${p.code} неизвестный тип.`,
+  cfg_no_host: p => `У среды ${p.code} укажите имя сервера и общую папку.`,
+  cfg_bad_keep: "Число копий в архиве — целое число.",
+  forbidden: "Запрос отклонён.",
+  internal: p => `Внутренняя ошибка: ${p.detail}`,
+  not_found: "Неизвестная команда."
+};
+
+let S = null;
+let filter = "all";
+let hidden = new Set();
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmtDate = s => {
+  if (!s) return "";
+  const d = new Date(s);
+  return d.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit", year: "2-digit" }) + " " +
+    d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+};
+const envColor = c => {
+  const i = S ? S.envs.findIndex(e => e.code === c) : -1;
+  return PALETTE[(i < 0 ? 0 : i) % PALETTE.length];
+};
+const envTag = c => `<span class="envtag" style="background:${envColor(c)}">${esc(c)}</span>`;
+const envOf = c => S.envs.find(e => e.code === c) || {};
+const ICON = {
+  folder: '<svg class="i" viewBox="0 0 24 24"><path d="M3 6h6l2 2h10v11H3z"/></svg>',
+  open: '<svg class="i" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v6H4V6h6"/></svg>',
+  tag: '<svg class="i" viewBox="0 0 24 24"><path d="M3 12V3h9l9 9-9 9zM7.5 7.5h.01"/></svg>',
+  copy: '<svg class="i" viewBox="0 0 24 24"><path d="M8 8h12v12H8zM4 16V4h12"/></svg>',
+  db: '<svg class="i" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>',
+  pen: '<svg class="i" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16zM14 6l4 4"/></svg>',
+  check: '<svg class="i" viewBox="0 0 24 24"><path d="M5 12l5 5 9-10"/></svg>',
+  x: '<svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+  up: '<svg class="i" viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg>',
+  down: '<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>',
+  wand: '<svg class="i" viewBox="0 0 24 24"><path d="M15 4V2M15 10V8M11 6h2M17 6h2M3 21l12-12"/></svg>'
+};
+
+/* per-viewer preference: hidden reports */
+try { hidden = new Set(JSON.parse(localStorage.getItem("rm.hidden") || "[]")); } catch (e) { hidden = new Set(); }
+function saveHidden() { try { localStorage.setItem("rm.hidden", JSON.stringify([...hidden])); } catch (e) { /* ignore */ } }
+
+function toast(msg, err) {
+  const t = $("#toast");
+  t.textContent = msg; t.className = "toast show" + (err ? " err" : "");
+  clearTimeout(t._h); t._h = setTimeout(() => t.className = "toast", err ? 6500 : 3200);
+}
+function errText(e) {
+  const f = ERR[e.code];
+  return typeof f === "function" ? f(e.params || {}) : (f || e.code);
+}
+
+async function api(name, body) {
+  const r = await fetch("/api/" + name, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+  const data = await r.json().catch(() => ({ code: "internal", params: { detail: r.statusText } }));
+  if (r.ok) return data;
+  if (data.code === "maybe_open" && !body.force) {
+    const go = await confirmBox("Похоже, отчёт открыт",
+      "В Power BI Desktop открыт отчёт с таким же именем. Если это именно эта копия — сохраните и закройте её.<br><br>Продолжить?", "Продолжить");
+    if (go) return api(name, { ...body, force: true });
+    throw { silent: true };
+  }
+  throw data;
+}
+
+async function load(spin) {
+  if (spin) $("#refIcon").classList.add("spin");
+  try {
+    const r = await fetch("/api/state");
+    const data = await r.json();
+    if (!r.ok) throw data;
+    S = data; render();
+  } catch (e) {
+    toast(e.code ? errText(e) : "Приложение не отвечает — запустите его снова.", true);
+  } finally { $("#refIcon").classList.remove("spin"); }
+}
+
+function attention(rep) {
+  return S.envs.some(e => {
+    const i = rep.instances[e.code];
+    if (!i) return false;
+    if (!i.exists) return true;
+    return i.status !== "ok" || !i.server_ok || !i.label_ok;
+  });
+}
+
+function render() {
+  const q = $("#q").value.trim().toLowerCase();
+  const all = S.reports;
+  const picked = all.filter(r => !hidden.has(r.id));
+  $("#pickLabel").textContent = picked.length === all.length ? "Отчёты: все" : `Отчёты: ${picked.length} из ${all.length}`;
+  $("#pickBtn").classList.toggle("on", picked.length !== all.length);
+  $("#cntAll").textContent = picked.length;
+  $("#cntAttn").textContent = picked.filter(attention).length;
+  const reps = picked.filter(r => (!q || r.name.toLowerCase().includes(q)) && (filter === "all" || attention(r)));
+  $("#setup").style.display = S.envs.some(e => e.configured) ? "none" : "block";
+  $("#hint").style.display = all.length && all.every(x => !x.versions.length) ? "block" : "none";
+  $("#footer").textContent = `Версии отчётов ${S.version}`;
+
+  const g = $("#grid");
+  g.style.setProperty("--envs", S.envs.length);
+  let h = `<div class="hcell"><div class="code" style="color:var(--muted)">ОТЧЁТ</div><div class="t">${reps.length} из ${all.length}</div></div>`;
+  for (const e of S.envs) {
+    const net = e.kind === "network";
+    h += `<div class="hcell"><div class="code"><i style="background:${envColor(e.code)}"></i>${esc(e.code)}${e.prod ? ' <span style="color:var(--bad)" title="Рабочий прод">●</span>' : ""}</div>
+      <div class="t">${esc(e.title)}</div>
+      <div class="srv">${e.server ? `сервер: ${esc(e.server)} · ` : ""}${e.configured
+        ? `<button class="link" data-act="openroot" data-key="${esc(e.code)}">папка</button>${net ? ` · <button class="link" data-act="openroot" data-key="archive:${esc(e.code)}">архив</button>` : ""}`
+        : `<button class="link" data-act="settings">указать папку</button>`}</div>
+      ${e.configured && !e.reachable ? `<div class="warnline">папка недоступна</div>` : ""}</div>`;
+  }
+  if (!reps.length) {
+    const msg = !all.length ? "Отчётов пока нет. Укажите папки в «Настройках» — найденные отчёты появятся ниже." : "Ничего не найдено";
+    h += `<div class="empty-note" style="grid-column:1/-1">${msg}</div>`;
+  }
+  for (const r of reps) {
+    const lt = r.latest;
+    h += `<div class="rcell"><div class="rname">${esc(r.name)}
+        <button class="ibtn edit" data-act="renamerep" data-r="${esc(r.id)}" title="Переименовать отчёт">${ICON.pen}</button></div>
+      <div class="rmeta">${lt ? `последняя <b>v${esc(lt.version)}</b> · ${fmtDate(lt.date)}${lt.comment ? `<br>${esc(lt.comment)}` : ""}` : "версий ещё нет"}</div>
+      <div class="ractions">
+        <button class="btn sm primary" data-act="copy" data-r="${esc(r.id)}">${ICON.copy}Копировать…</button>
+        <button class="btn sm" data-act="history" data-r="${esc(r.id)}">История</button>
+        ${Object.keys(r.instances).length ? "" : `<button class="btn sm danger" data-act="delrep" data-r="${esc(r.id)}">Удалить</button>`}
+      </div></div>`;
+    for (const e of S.envs) h += `<div class="cell">${cell(r, e)}</div>`;
+  }
+  g.innerHTML = h;
+  renderPicker();
+  renderUnassigned();
+  renderJournal();
+}
+
+function cell(r, e) {
+  const i = r.instances[e.code];
+  const prod = e.manual ? prodLine(r, e) : "";
+  if (!e.configured) return `<div class="inst empty">папка не задана</div>`;
+  if (!i) return `<div class="inst empty"><div style="text-align:center">нет копии${prod}</div></div>`;
+  if (!i.exists) {
+    return `<div class="inst st-missing"><span class="badge b-missing">● ${ST_TEXT.missing}</span>
+      <div class="meta">${esc(i.rel)}</div>
+      <div class="tools"><button class="ibtn" data-act="unlink" data-r="${esc(r.id)}" data-e="${e.code}">${ICON.x}Отвязать</button></div>${prod}</div>`;
+  }
+  const lt = r.latest;
+  let ver;
+  if (i.version) ver = `<span class="ver">v${esc(i.version)}</span>`;
+  else if (i.status === "changed") ver = `<span class="ver none">изменён ${i.label ? `после v${esc(i.label)}` : ""}</span>`;
+  else ver = `<span class="ver none">без версии</span>`;
+  const stText = i.status === "old" && lt ? `Устарела · есть v${esc(lt.version)}` : ST_TEXT[i.status];
+  const badge = i.status === "new" ? "" : `<span class="badge b-${i.status}">● ${stText}</span>`;
+
+  const servers = [...new Set(S.envs.map(x => x.server).filter(Boolean))];
+  let pills = "";
+  if (i.server !== null && i.server !== undefined) {
+    const other = servers.find(s => s !== i.server) || e.server || i.server;
+    pills += `<button class="pill ${i.server_ok ? "srv-ok" : "srv-bad"}" title="Сменить на ${esc(other)}"
+      data-act="server" data-r="${esc(r.id)}" data-e="${e.code}" data-v="${esc(other)}">${ICON.db}${esc(i.server)}${i.server_ok ? "" : ` → нужен ${esc(e.server)}`}</button>`;
+  }
+  if (i.open === "yes") pills += `<span class="pill open">открыт в Desktop</span>`;
+  if (i.version && !i.label_ok) {
+    pills += `<button class="pill warn" data-act="rename" data-r="${esc(r.id)}" data-e="${e.code}" title="Переименовать папку под v${esc(i.version)}">${ICON.pen}папка ${i.label ? "v" + esc(i.label) : "без версии"} → v${esc(i.version)}</button>`;
+  }
+  const fixBtn = (i.status === "changed" || i.status === "new")
+    ? `<button class="ibtn ${i.status === "changed" ? "hl" : ""}" data-act="fix" data-r="${esc(r.id)}" data-e="${e.code}" title="Зафиксировать версию и переименовать папку">${ICON.tag}Зафиксировать</button>` : "";
+  const copyBtn = i.version
+    ? `<button class="ibtn" data-act="copy" data-r="${esc(r.id)}" data-e="${e.code}" title="Копировать эту версию">${ICON.copy}</button>` : "";
+  return `<div class="inst st-${i.status}">
+    <div>${ver}</div>${badge}
+    <div class="meta" title="${esc(i.path)}">${esc(i.rel)}<br>изменён ${fmtDate(i.mtime)}</div>
+    <div class="pills">${pills}</div>
+    <div class="tools">${fixBtn}${copyBtn}
+      <button class="ibtn" data-act="openfolder" data-r="${esc(r.id)}" data-e="${e.code}" title="Открыть папку">${ICON.folder}</button>
+      <button class="ibtn" data-act="openreport" data-r="${esc(r.id)}" data-e="${e.code}" title="Открыть в Power BI Desktop">${ICON.open}</button>
+    </div>${prod}</div>`;
+}
+
+function prodLine(r, e) {
+  const items = r.prod || [];
+  const done = [...items].reverse().find(t => t.confirmed);
+  const pend = [...items].reverse().find(t => !t.confirmed && t.prepared);
+  if (!done && !pend) return "";
+  let h = `<div class="prodline">На сервере: ${done ? `<b>v${esc(done.version)}</b> · ${fmtDate(done.confirmed)}` : "<b>неизвестно</b>"}`;
+  if (pend && (!done || pend.prepared > done.confirmed)) {
+    h += `<br>Подготовлена v${esc(pend.version)} — перенесите вручную
+      <div class="tools"><button class="ibtn go" data-act="prodok" data-r="${esc(r.id)}" data-e="${esc(e.code)}" data-v="${esc(pend.version)}">${ICON.check}Перенёс</button></div>`;
+  }
+  return h + "</div>";
+}
+
+/* ---------- report picker ---------- */
+function renderPicker() {
+  const q = $("#pickQ").value.trim().toLowerCase();
+  $("#pickList").innerHTML = S.reports.filter(r => !q || r.name.toLowerCase().includes(q)).map(r =>
+    `<label><input type="checkbox" data-pick="${esc(r.id)}" ${hidden.has(r.id) ? "" : "checked"}> ${esc(r.name)}</label>`
+  ).join("") || '<div class="muted" style="padding:6px">Нет отчётов</div>';
+}
+$("#pickBtn").onclick = ev => { ev.stopPropagation(); $("#pickPop").classList.toggle("show"); $("#pickQ").focus(); };
+$("#pickPop").addEventListener("click", ev => ev.stopPropagation());
+$("#pickQ").oninput = renderPicker;
+$("#pickList").addEventListener("change", ev => {
+  const id = ev.target.dataset.pick;
+  if (!id) return;
+  if (ev.target.checked) hidden.delete(id); else hidden.add(id);
+  saveHidden(); render();
+});
+$("#pickAll").onclick = () => { hidden.clear(); saveHidden(); render(); };
+$("#pickNone").onclick = () => { S.reports.forEach(r => hidden.add(r.id)); saveHidden(); render(); };
+$("#pickClose").onclick = () => $("#pickPop").classList.remove("show");
+document.addEventListener("click", () => $("#pickPop").classList.remove("show"));
+
+function renderUnassigned() {
+  const box = $("#unassignedBox");
+  if (!S.unassigned.length) { box.innerHTML = ""; return; }
+  const opts = S.reports.map(r => `<option value="${esc(r.id)}">${esc(r.name)}</option>`).join("");
+  box.innerHTML = `<h2>Найдены папки отчётов без привязки (${S.unassigned.length})
+      <button class="btn sm primary" data-act="autolink">${ICON.wand}Разобрать автоматически</button></h2>
+    <div class="sub" style="margin:-4px 0 10px">«Разобрать автоматически» объединит копии с одинаковым именем .pbip в один отчёт.
+      Остальные привяжите вручную или скройте.</div>
+    <div class="cards">${S.unassigned.map((u, k) => `<div class="card">
+      ${envTag(u.env)} <b>${esc(u.pbip)}</b>
+      <div class="p">${esc(u.rel)}</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <select id="ua${k}"><option value="">— к отчёту… —</option>${opts}<option value="__new">+ новый отчёт</option></select>
+        <button class="btn sm" data-act="link" data-k="${k}">Привязать</button>
+        <button class="btn sm" data-act="ignore" data-k="${k}">Скрыть</button>
+      </div></div>`).join("")}</div>`;
+}
+
+const J = {
+  version_fixed: d => `Зафиксирована версия <b>v${esc(d.version)}</b>${d.comment ? ` — ${esc(d.comment)}` : ""}`,
+  version_reused: d => `Папка приведена к версии <b>v${esc(d.version)}</b>`,
+  renamed: d => `Папка переименована под <b>v${esc(d.version)}</b>`,
+  copied: d => `Скопирована <b>v${esc(d.version)}</b>${d.archived ? "; прежняя копия — в архиве" : ""}`,
+  server: d => `Сервер: ${esc(d.old)} → <b>${esc(d.new)}</b>`,
+  linked: d => `Привязана папка ${esc(d.rel)}`,
+  unlinked: d => `Отвязана папка ${esc(d.rel)}`,
+  ignored: d => `Скрыта папка ${esc(d.rel)}`,
+  relinked: d => `Папка найдена после переименования: ${esc(d.new)}`,
+  prod_confirmed: d => `Перенесена на сервер <b>v${esc(d.version)}</b>`,
+  report_renamed: d => `Отчёт переименован: ${esc(d.old)} → <b>${esc(d.new)}</b>`,
+  report_deleted: d => `Отчёт удалён из списка: ${esc(d.name)}`,
+  config_saved: d => `Сохранены настройки (${esc((d.envs || []).join(", "))})`
+};
+function repName(id) { return (S.reports.find(r => r.id === id) || {}).name || id || ""; }
+function renderJournal() {
+  const rows = S.journal.map(j => `<div class="jrow"><div class="jt">${fmtDate(j.time)} ${j.env ? envTag(j.env) : ""}</div>
+    ${j.report ? `<div><b>${esc(repName(j.report))}</b></div>` : ""}
+    <div>${(J[j.action] || (() => esc(j.action)))(j.data || {})}</div>
+    ${j.data && (j.data.path || j.data.rel) ? `<div class="jc">${esc(j.data.path || j.data.rel)}</div>` : ""}</div>`).join("");
+  $("#journal").innerHTML = rows || `<div class="empty-note">Пока пусто</div>`;
+}
+
+/* ---------- modals ---------- */
+function openModal(html, wide) {
+  $("#modal").className = "modal" + (wide ? " wide" : "");
+  $("#modal").innerHTML = html; $("#veil").classList.add("show");
+}
+function closeModal() { $("#veil").classList.remove("show"); }
+$("#veil").addEventListener("mousedown", ev => { if (ev.target.id === "veil" && !$("#modal").classList.contains("wide")) closeModal(); });
+document.addEventListener("keydown", ev => { if (ev.key === "Escape") { closeModal(); $("#drawer").classList.remove("show"); $("#pickPop").classList.remove("show"); } });
+
+function confirmBox(title, html, okText) {
+  return new Promise(res => {
+    openModal(`<h3>${title}</h3><p class="lead">${html}</p>
+      <div class="foot"><button class="btn" id="cNo">Отмена</button><button class="btn primary" id="cYes">${okText || "Да"}</button></div>`);
+    $("#cNo").onclick = () => { closeModal(); res(false); };
+    $("#cYes").onclick = () => { closeModal(); res(true); };
+  });
+}
+function promptBox(title, label, value) {
+  return new Promise(res => {
+    openModal(`<h3>${title}</h3><div class="field" style="margin-top:14px"><label>${label}</label><input type="text" id="pVal" value="${esc(value)}"></div>
+      <div class="foot"><button class="btn" id="pNo">Отмена</button><button class="btn primary" id="pYes">OK</button></div>`);
+    const done = v => { closeModal(); res(v); };
+    $("#pNo").onclick = () => done(null);
+    $("#pYes").onclick = () => done($("#pVal").value.trim() || null);
+    $("#pVal").onkeydown = ev => { if (ev.key === "Enter") done($("#pVal").value.trim() || null); };
+    $("#pVal").focus(); $("#pVal").select();
+  });
+}
+
+function bump(ver, major) {
+  if (!ver) return "1.0";
+  const p = ver.split(".").map(Number);
+  if (major) return (p[0] + 1) + ".0";
+  while (p.length < 2) p.push(0);
+  p[1] += 1; p.length = 2;
+  return p.join(".");
+}
+
+function fixModal(rid, env) {
+  const r = S.reports.find(x => x.id === rid);
+  const i = r.instances[env];
+  const lt = r.latest ? r.latest.version : null;
+  const openWarn = i.open === "yes" ? `<div class="alert">Отчёт сейчас открыт в Power BI Desktop. Сохраните и закройте его — папку нельзя переименовать, пока она открыта.</div>` : "";
+  openModal(`<h3>Зафиксировать версию — ${esc(r.name)}</h3>
+    <p class="lead">${envTag(env)} ${esc(i.rel)} · изменён ${fmtDate(i.mtime)}<br>
+    Папка будет переименована в «pbip ${esc(r.name)} v…», содержимое запомнится в журнале версий.</p>
+    ${openWarn}
+    <div class="field"><label>Номер версии ${lt ? `(последняя — v${esc(lt)})` : ""}</label>
+      <div class="verbox">v<input type="text" id="fVer" value="${esc(bump(lt, false))}">
+        <button class="btn sm" id="fMinor">+0.1</button><button class="btn sm" id="fMajor">+1.0</button></div></div>
+    <div class="field"><label>Что изменилось</label><textarea id="fCom" rows="3" placeholder="Например: новая страница «Історія бонусів»"></textarea></div>
+    <div class="foot"><button class="btn" id="fNo">Отмена</button><button class="btn primary" id="fYes">${ICON.tag}Зафиксировать</button></div>`);
+  $("#fMinor").onclick = () => $("#fVer").value = bump(lt, false);
+  $("#fMajor").onclick = () => $("#fVer").value = bump(lt, true);
+  $("#fNo").onclick = closeModal;
+  $("#fYes").onclick = async () => {
+    $("#fYes").disabled = true;
+    try {
+      const res = await api("fix_version", { report: rid, env, version: $("#fVer").value, comment: $("#fCom").value });
+      toast(res.reused ? `Это содержимое уже было версией v${res.version} — папка переименована` : `Версия v${res.version} зафиксирована`);
+      await load();
+      copyModal(rid, env);
+    } catch (e) {
+      $("#fYes").disabled = false;
+      if (!e.silent) toast(errText(e), true);
+    }
+  };
+}
+
+function copyModal(rid, fromEnv) {
+  const r = S.reports.find(x => x.id === rid);
+  const sources = S.envs.filter(e => r.instances[e.code] && r.instances[e.code].version);
+  if (!sources.length) {
+    openModal(`<h3>Копировать — ${esc(r.name)}</h3><p class="lead">Нет копии с зафиксированной версией. Сначала нажмите «Зафиксировать» в нужной среде.</p>
+      <div class="foot"><button class="btn" id="cNo">Понятно</button></div>`);
+    $("#cNo").onclick = closeModal;
+    return;
+  }
+  let src = sources.find(e => e.code === fromEnv) ||
+    sources.find(e => r.latest && r.instances[e.code].version === r.latest.version) || sources[0];
+  const draw = () => {
+    const sv = r.instances[src.code].version;
+    const order = S.envs.map(e => e.code);
+    const targets = S.envs.filter(e => e.code !== src.code && e.configured);
+    const rec = targets.find(e => order.indexOf(e.code) > order.indexOf(src.code) &&
+      !e.prod && (!r.instances[e.code] || r.instances[e.code].version !== sv));
+    openModal(`<h3>Копировать — ${esc(r.name)}</h3>
+      <p class="lead">Отметьте, куда положить версию. Прежняя копия уйдёт в архив, имя сервера внутри поставится само.</p>
+      <div class="field"><label>Откуда</label><select id="cSrc">${sources.map(e =>
+        `<option value="${e.code}" ${e.code === src.code ? "selected" : ""}>${e.code} — ${esc(e.title)} · v${esc(r.instances[e.code].version)}</option>`).join("")}</select></div>
+      <div class="field"><label>Куда</label>${targets.map(e => {
+        const t = r.instances[e.code];
+        const cur = !t ? "нет копии" : !t.exists ? "папка не найдена" : t.version ? "v" + t.version : (t.status === "changed" ? "изменён, без версии" : "без версии");
+        const notes = [];
+        if (e.server) notes.push(`сервер станет <b>${esc(e.server)}</b>`);
+        if (t && t.status === "changed") notes.push(`<span style="color:var(--chg)">в копии есть незафиксированные правки — она уйдёт в архив</span>`);
+        if (t && t.version === sv) notes.push("уже эта версия");
+        if (e.kind === "network") notes.push(`на сервере ${esc(e.host)}`);
+        if (e.manual) notes.push(`соберётся в папке «${esc(e.root)}» — дальше перенесите вручную`);
+        if (!e.reachable) notes.push(`<span style="color:var(--bad)">папка сейчас недоступна</span>`);
+        const on = rec && rec.code === e.code;
+        return `<label class="tgt ${on ? "on" : ""}" data-env="${e.code}">
+          <input type="checkbox" value="${e.code}" ${on ? "checked" : ""}>
+          <div><div class="line1">${envTag(e.code)} <b>${esc(e.title)}</b> ${on ? '<span class="rec">рекомендуем</span>' : ""}${e.prod ? '<span class="rec" style="color:var(--bad);border-color:var(--bad)">рабочий прод</span>' : ""}</div>
+          <div class="line1" style="margin-top:3px">${esc(cur)} <span class="arrow">→</span> <b>v${esc(sv)}</b></div>
+          <div class="note">${notes.join(" · ")}</div></div></label>`;
+      }).join("")}</div>
+      <div id="cProdOk" style="display:none" class="alert"><label class="check"><input type="checkbox" id="cProdChk"> <span id="cProdTxt"></span></label></div>
+      <div id="cRes"></div>
+      <div class="foot"><button class="btn" id="cNo">Закрыть</button><button class="btn primary" id="cGo">${ICON.copy}Копировать</button></div>`);
+    $("#cSrc").onchange = ev => { src = S.envs.find(e => e.code === ev.target.value); draw(); };
+    const sync = () => {
+      const picked = [...document.querySelectorAll(".tgt input:checked")].map(x => x.value);
+      document.querySelectorAll(".tgt").forEach(l => l.classList.toggle("on", picked.includes(l.dataset.env)));
+      const prods = picked.map(envOf).filter(e => e.prod);
+      $("#cProdOk").style.display = prods.length ? "block" : "none";
+      $("#cProdTxt").textContent = `Понимаю: копирую в рабочий прод (${prods.map(e => e.title).join(", ")})`;
+      $("#cGo").disabled = !picked.length || (prods.length && !$("#cProdChk").checked);
+    };
+    document.querySelectorAll(".tgt input").forEach(x => x.onchange = sync);
+    $("#cProdChk").onchange = sync;
+    sync();
+    $("#cNo").onclick = closeModal;
+    $("#cGo").onclick = async () => {
+      const picked = [...document.querySelectorAll(".tgt input:checked")].map(x => x.value);
+      $("#cGo").disabled = true; $("#cGo").innerHTML = "Копирую…";
+      try {
+        const res = await api("copy", { report: rid, from: src.code, targets: picked });
+        $("#cRes").innerHTML = res.results.map(x => x.ok
+          ? `<div class="result ok">${envTag(x.env)} v${esc(res.version)} — готово<br><span class="meta">${esc(x.path)}</span></div>`
+          : `<div class="result err">${envTag(x.env)} ${esc(errText(x))}</div>`).join("");
+        $("#cGo").style.display = "none";
+        load();
+      } catch (e) {
+        $("#cGo").disabled = false; $("#cGo").innerHTML = ICON.copy + "Копировать";
+        if (!e.silent) toast(errText(e), true);
+      }
+    };
+  };
+  draw();
+}
+
+function historyModal(rid) {
+  const r = S.reports.find(x => x.id === rid);
+  const where = v => S.envs.filter(e => r.instances[e.code] && r.instances[e.code].version === v).map(e => envTag(e.code)).join(" ");
+  openModal(`<h3>История версий — ${esc(r.name)}</h3><p class="lead">Что и когда было зафиксировано, и где эта версия лежит сейчас.</p>
+    ${r.versions.length ? r.versions.map(v => `<div class="jrow"><div style="display:flex;gap:8px;align-items:center"><span class="ver" style="font-size:16px">v${esc(v.version)}</span>${where(v.version)}</div>
+      <div class="jt">${fmtDate(v.date)} · зафиксирована в ${esc(v.env)}</div>${v.comment ? `<div>${esc(v.comment)}</div>` : ""}</div>`).join("") : '<div class="empty-note">Версий ещё нет</div>'}
+    <div class="foot"><button class="btn" id="hNo">Закрыть</button></div>`);
+  $("#hNo").onclick = closeModal;
+}
+
+/* ---------- settings ---------- */
+let CFG = null, INFO = null, SAVED_CODES = new Set(), OPEN_HOWTO = new Set();
+
+async function settingsModal() {
+  try {
+    const res = await api("get_config", {});
+    CFG = JSON.parse(JSON.stringify(res.config));
+    INFO = res.info;
+    SAVED_CODES = new Set(CFG.envs.map(e => e.code));
+    drawSettings();
+  } catch (e) { if (!e.silent) toast(errText(e), true); }
+}
+
+function readSettingsForm() {
+  if (!$("#sParam")) return;
+  CFG.server_param = $("#sParam").value;
+  CFG.archive_root = $("#sArch").value;
+  CFG.archive_keep = $("#sKeep").value;
+  document.querySelectorAll("[data-ef]").forEach(el => {
+    const env = CFG.envs[+el.dataset.ei];
+    env[el.dataset.ef] = el.type === "checkbox" ? el.checked : el.value;
+  });
+}
+
+function rootPreview(env) {
+  if (env.kind === "network") {
+    const h = (env.host || "").trim().replace(/^\\+/, ""), s = (env.share || "").trim().replace(/^\\+|\\+$/g, "");
+    return h && s ? `\\\\${h}\\${s}` : "";
+  }
+  return env.root || "";
+}
+
+function drawSettings() {
+  const envHtml = CFG.envs.map((e, k) => {
+    const kind = e.kind || "local";
+    const fixed = SAVED_CODES.has(e.code);
+    const pathPart = kind === "network" ? `
+        <div class="c4"><span class="flabel">Имя сервера</span><input type="text" data-ei="${k}" data-ef="host" value="${esc(e.host || "")}" placeholder="server.domain.lan"></div>
+        <div class="c3"><span class="flabel">Общая папка (share)</span><input type="text" data-ei="${k}" data-ef="share" value="${esc(e.share || "")}" placeholder="Prod_BI"></div>
+        <div class="c5"><span class="flabel">Путь к папке на самом сервере</span><input type="text" data-ei="${k}" data-ef="server_path" value="${esc(e.server_path || "")}" placeholder="C:\\Power BI\\Prod_BI"></div>
+        <div class="c5"><span class="flabel">Учётка на сервере (как в whoami)</span><input type="text" data-ei="${k}" data-ef="account" value="${esc(e.account || "")}" placeholder="server\\user"></div>
+        <div class="c7" style="grid-column: span 7"><span class="flabel">Путь, по которому приложение открывает папку</span>
+          <div class="muted" style="padding-top:7px;font-family:Consolas,monospace">${esc(rootPreview(e)) || "— заполните сервер и общую папку —"}</div></div>`
+      : `<div class="c12"><span class="flabel">${kind === "manual" ? "Папка, где собирать пакет для переноса" : "Папка с отчётами"}</span>
+          <input type="text" data-ei="${k}" data-ef="root" value="${esc(e.root || "")}" placeholder="C:\\Power BI\\Dev  или  \\\\server\\share"></div>`;
+    return `<div class="envcard">
+      <div class="top">${envTag(e.code || "?")}<b>${esc(e.title || "Новая среда")}</b><div class="grow"></div>
+        <button class="ibtn" data-sact="up" data-ei="${k}" title="Выше" ${k === 0 ? "disabled" : ""}>${ICON.up}</button>
+        <button class="ibtn" data-sact="down" data-ei="${k}" title="Ниже" ${k === CFG.envs.length - 1 ? "disabled" : ""}>${ICON.down}</button>
+        <button class="ibtn" data-sact="del" data-ei="${k}" title="Удалить среду">${ICON.x}</button></div>
+      <div class="fgrid">
+        <div class="c2"><span class="flabel">Код</span><input type="text" data-ei="${k}" data-ef="code" value="${esc(e.code)}" ${fixed ? "disabled title='Код сохранённой среды не меняется — по нему привязаны копии'" : ""} placeholder="TEST"></div>
+        <div class="c4"><span class="flabel">Название</span><input type="text" data-ei="${k}" data-ef="title" value="${esc(e.title)}" placeholder="Тест"></div>
+        <div class="c6"><span class="flabel">Где лежат отчёты</span><select data-ei="${k}" data-ef="kind" data-redraw="1">
+          ${Object.entries(KIND_TEXT).map(([v, t]) => `<option value="${v}" ${kind === v ? "selected" : ""}>${t}</option>`).join("")}</select></div>
+        ${pathPart}
+        <div class="c4"><span class="flabel">Сервер внутри отчёта</span><input type="text" data-ei="${k}" data-ef="server" value="${esc(e.server || "")}" placeholder="пусто — не менять"></div>
+        <div class="c8" style="display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap">
+          <label class="check"><input type="checkbox" data-ei="${k}" data-ef="prod" ${e.prod ? "checked" : ""}> Рабочий прод — спрашивать подтверждение</label>
+          <div class="grow"></div>
+          <button class="btn sm" data-sact="test" data-ei="${k}">${ICON.check}Проверить</button>
+          ${kind === "network" ? `<button class="btn sm" data-sact="howto" data-ei="${k}">${OPEN_HOWTO.has(k) ? "Скрыть инструкцию" : "Как подключить"}</button>` : ""}
+        </div>
+      </div>
+      <div class="testres" id="tr${k}"></div>
+      ${kind === "network" && OPEN_HOWTO.has(k) ? howtoHtml(e) : ""}
+    </div>`;
+  }).join("");
+  openModal(`<h3>Настройки</h3>
+    <p class="lead">Где лежат отчёты в каждой среде и какой сервер ставить внутри. Сохраняется в config.json рядом с приложением —
+      на другом компьютере просто укажите свои папки.</p>
+    <h4>Среды — в порядке продвижения (слева направо)</h4>
+    ${envHtml}
+    <button class="btn sm" data-sact="add">+ Добавить среду</button>
+    <h4>Общие</h4>
+    <div class="fgrid">
+      <div class="c4"><span class="flabel">Имя параметра сервера в модели</span><input type="text" id="sParam" value="${esc(CFG.server_param || "")}" placeholder="Server">
+        <div class="muted" style="margin-top:4px">как в expressions.tmdl: <code>expression ИМЯ = "dev"</code></div></div>
+      <div class="c6"><span class="flabel">Папка архива прежних копий</span><input type="text" id="sArch" value="${esc(CFG.archive_root || "")}" placeholder="${esc(INFO.archive_default)}">
+        <div class="muted" style="margin-top:4px">пусто — рядом с приложением. Для сетевой среды архив лежит на том же сервере.</div></div>
+      <div class="c2"><span class="flabel">Хранить копий</span><input type="text" id="sKeep" value="${esc(CFG.archive_keep ?? 10)}"></div>
+    </div>
+    <div class="muted" style="margin-top:14px">Этот компьютер: ${esc(INFO.computer)} · ${esc(INFO.user)} · IP ${esc(INFO.ips.join(", ") || "—")} · приложение ${esc(INFO.version)} в ${esc(INFO.app_dir)}</div>
+    <div class="foot"><button class="btn" id="sNo">Отмена</button><button class="btn primary" id="sYes">Сохранить</button></div>`, true);
+  $("#sNo").onclick = closeModal;
+  $("#sYes").onclick = saveSettings;
+  document.querySelectorAll("[data-redraw]").forEach(el => el.onchange = () => { readSettingsForm(); drawSettings(); });
+}
+
+function howtoHtml(e) {
+  const host = (e.host || "SERVER").trim();
+  const share = (e.share || "Reports").trim();
+  const spath = (e.server_path || "C:\\Reports").trim();
+  const shortHost = host.split(".")[0];
+  const acc = (e.account || `${shortHost}\\${INFO.user.split("\\").pop()}`).trim();
+  const ips = INFO.ips.length ? INFO.ips : ["IP_ЭТОГО_КОМПЬЮТЕРА"];
+  const ipList = ips.map(x => `"${x}"`).join(",");
+  const serverScript =
+`$user   = "${acc}"
+$folder = "${spath}"
+$share  = "${share}"
+
+if (-not (Test-Path $folder)) {
+    Write-Host "Folder not found: $folder" -ForegroundColor Red
+    return
+}
+if (-not (Get-SmbShare -Name $share -ErrorAction SilentlyContinue)) {
+    New-SmbShare -Name $share -Path $folder -ChangeAccess $user | Out-Null
+}
+icacls $folder /grant "\${user}:(OI)(CI)M" | Out-Null
+if (-not (Get-NetFirewallRule -DisplayName "SMB for Report Manager" -ErrorAction SilentlyContinue)) {
+    New-NetFirewallRule -DisplayName "SMB for Report Manager" -Direction Inbound -Protocol TCP -LocalPort 445 -RemoteAddress @(${ipList}) -Action Allow | Out-Null
+}
+Get-Service LanmanServer | Select-Object Status, StartType
+Get-SmbShareAccess -Name $share | Select-Object AccountName, AccessRight
+Write-Host "Done" -ForegroundColor Green`;
+  const localCmd = `cmdkey /add:${host} /user:${acc} /pass`;
+  const resetCmd = `cmdkey /delete:${host}\ncmdkey /add:${host} /user:${acc} /pass`;
+  const eventsCmd =
+`Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4625} -MaxEvents 10 |
+  ForEach-Object {
+    $x = [xml]$_.ToXml(); $d = @{}
+    $x.Event.EventData.Data | ForEach-Object { $d[$_.Name] = $_.'#text' }
+    [pscustomobject]@{ Time=$_.TimeCreated; User=$d.TargetUserName; From=$d.IpAddress; SubCode=$d.SubStatus }
+  } | Format-Table -AutoSize`;
+  const code = t => `<div class="cblock"><button class="btn sm cp" data-copy="${esc(t)}">Копировать</button>${esc(t)}</div>`;
+  return `<div class="howto">
+    <b>Как подключить папку на сервере ${esc(host)}</b>
+    <div class="muted">Команды уже подставлены из полей выше. Нужен вход на сервер (RDP) и права администратора там.</div>
+    <div class="step"><div class="n">1</div><div><p>На сервере (в RDP-сессии) узнайте точное имя учётки и впишите его в поле «Учётка на сервере»:</p>${code("whoami")}</div></div>
+    <div class="step"><div class="n">2</div><div><p>На сервере в <b>PowerShell от имени администратора</b> — общая папка, права и порт 445 только для этого компьютера (${esc(ips.join(", "))}). Вставьте целиком; повторный запуск безопасен:</p>${code(serverScript)}
+      <p class="muted">В конце должно быть: <b>Running</b>, строка с вашей учёткой и правом <b>Change</b>, зелёное <b>Done</b>.</p></div></div>
+    <div class="step"><div class="n">3</div><div><p>Здесь, на ${esc(INFO.computer)}, в обычном PowerShell сохраните пароль от учётки на сервере (тот же, что в RDP). Пароль никуда, кроме Windows, не уходит:</p>${code(localCmd)}</div></div>
+    <div class="step"><div class="n">4</div><div><p>Нажмите <b>Проверить</b> выше, затем <b>Сохранить</b>.</p></div></div>
+    <p><b>Если не получается</b></p>
+    <table class="codes">
+      <tr><td>папка недоступна, сеть не найдена</td><td>порт 445 закрыт — повторите шаг 2 или попросите администратора открыть его для ${esc(ips.join(", "))}</td></tr>
+      <tr><td>доступ запрещён (Access denied)</td><td>сохранён неверный пароль — пересохраните:</td></tr>
+    </table>
+    ${code(resetCmd)}
+    <p class="muted">Всё ещё отказ — на сервере посмотрите причину (PowerShell от администратора):</p>
+    ${code(eventsCmd)}
+    <table class="codes">
+      <tr><td>0xC000006A</td><td>неверный пароль</td></tr>
+      <tr><td>0xC0000064</td><td>учётка не найдена — проверьте имя из whoami</td></tr>
+      <tr><td>0xC000015B</td><td>политика сервера запрещает этой учётке вход по сети</td></tr>
+      <tr><td>0xC0000072</td><td>учётка отключена</td></tr>
+    </table>
+  </div>`;
+}
+
+async function saveSettings() {
+  readSettingsForm();
+  $("#sYes").disabled = true;
+  try {
+    const res = await api("save_config", { config: CFG });
+    closeModal();
+    toast(res.restart ? "Сохранено. Порт изменится после перезапуска приложения." : "Настройки сохранены");
+    load();
+  } catch (e) {
+    $("#sYes").disabled = false;
+    if (!e.silent) toast(errText(e), true);
+  }
+}
+
+const TEST_TEXT = {
+  path_empty: "Папка не указана.",
+  path_not_found: "Папка не найдена или сервер недоступен (для сервера — проверьте порт 445 и пароль, см. «Как подключить»).",
+  path_no_write: "Папка открывается, но записывать в неё нельзя — нужны права на изменение.",
+  path_unreachable: "Папка недоступна."
+};
+
+document.addEventListener("click", async ev => {
+  const cp = ev.target.closest("[data-copy]");
+  if (cp) {
+    try { await navigator.clipboard.writeText(cp.dataset.copy); toast("Скопировано"); }
+    catch (e) { toast("Не удалось скопировать — выделите текст вручную", true); }
+    return;
+  }
+  const b = ev.target.closest("[data-sact]");
+  if (!b) return;
+  readSettingsForm();
+  const k = +b.dataset.ei;
+  const act = b.dataset.sact;
+  if (act === "add") {
+    CFG.envs.push({ code: "", title: "", kind: "local", root: "", server: "", prod: false });
+  } else if (act === "del") {
+    const e = CFG.envs[k];
+    if (SAVED_CODES.has(e.code) && !await confirmBox("Удалить среду",
+      `Убрать среду <b>${esc(e.code)}</b> из приложения? Файлы не удаляются; привязки копий останутся в журнале и вернутся, если среду добавить снова с тем же кодом.`, "Удалить")) {
+      return drawSettings();
+    }
+    CFG.envs.splice(k, 1);
+  } else if (act === "up" && k > 0) {
+    [CFG.envs[k - 1], CFG.envs[k]] = [CFG.envs[k], CFG.envs[k - 1]];
+  } else if (act === "down" && k < CFG.envs.length - 1) {
+    [CFG.envs[k + 1], CFG.envs[k]] = [CFG.envs[k], CFG.envs[k + 1]];
+  } else if (act === "howto") {
+    if (OPEN_HOWTO.has(k)) OPEN_HOWTO.delete(k); else OPEN_HOWTO.add(k);
+  } else if (act === "test") {
+    const out = $("#tr" + k);
+    out.className = "testres"; out.textContent = "Проверяю…";
+    try {
+      const res = await api("test_path", { env: CFG.envs[k] });
+      out.className = "testres " + (res.ok ? "ok" : "err");
+      out.textContent = res.ok ? `✓ Доступна, запись работает. Найдено отчётов: ${res.reports}.  ${res.path}` : (TEST_TEXT[res.code] || res.code) + (res.path ? `  ${res.path}` : "");
+    } catch (e) { out.className = "testres err"; out.textContent = errText(e); }
+    return;
+  }
+  drawSettings();
+});
+
+/* ---------- main clicks ---------- */
+document.addEventListener("click", async ev => {
+  const b = ev.target.closest("[data-act]");
+  if (!b) return;
+  const { act, r, e, v, k, key } = b.dataset;
+  try {
+    if (act === "copy") return copyModal(r, e);
+    if (act === "fix") return fixModal(r, e);
+    if (act === "history") return historyModal(r);
+    if (act === "settings") return settingsModal();
+    if (act === "openfolder") return await api("open", { report: r, env: e, what: "folder" });
+    if (act === "openreport") return await api("open", { report: r, env: e, what: "report" });
+    if (act === "openroot") return await api("open_path", { key });
+    if (act === "server") {
+      const i = S.reports.find(x => x.id === r).instances[e];
+      const ok = await confirmBox("Сменить сервер",
+        `${envTag(e)} ${esc(repName(r))}: <b>${esc(i.server)}</b> → <b>${esc(v)}</b>.<br>Меняется параметр сервера в модели.` +
+        (i.open === "yes" ? "<br><br>Отчёт открыт — Desktop предложит применить изменения." : ""), "Сменить");
+      if (!ok) return;
+      await api("server", { report: r, env: e, value: v });
+      toast(`Сервер: ${v}`); return load();
+    }
+    if (act === "rename") { await api("rename", { report: r, env: e }); toast("Папка переименована"); return load(); }
+    if (act === "renamerep") {
+      const name = await promptBox("Название отчёта", "Как отчёт будет называться в списке и в именах папок при следующей фиксации:", repName(r));
+      if (!name) return;
+      await api("rename_report", { report: r, name }); return load();
+    }
+    if (act === "delrep") {
+      if (!await confirmBox("Удалить отчёт", `Убрать «${esc(repName(r))}» из списка? У него нет копий; история версий останется в журнале.`, "Удалить")) return;
+      await api("delete_report", { report: r }); return load();
+    }
+    if (act === "unlink") {
+      if (!await confirmBox("Отвязать", "Убрать эту среду у отчёта? Файлы не трогаются.", "Отвязать")) return;
+      await api("unlink", { report: r, env: e }); return load();
+    }
+    if (act === "prodok") {
+      if (!await confirmBox("Ручной перенос", `Отметить, что <b>v${esc(v)}</b> «${esc(repName(r))}» перенесена на сервер?`, "Да, перенёс")) return;
+      await api("prod_confirm", { report: r, env: e, version: v });
+      toast("Отмечено"); return load();
+    }
+    if (act === "autolink") {
+      const res = await api("autolink", {});
+      toast(res.linked ? `Привязано копий: ${res.linked}` : "Нечего объединять — привяжите вручную");
+      return load();
+    }
+    if (act === "link" || act === "ignore") {
+      const u = S.unassigned[+k];
+      if (act === "ignore") { await api("ignore", { env: u.env, rel: u.rel }); return load(); }
+      const sel = $("#ua" + k).value;
+      if (!sel) return toast("Выберите отчёт", true);
+      const body = { env: u.env, rel: u.rel };
+      if (sel === "__new") {
+        const name = await promptBox("Новый отчёт", "Название:", u.pbip.replace(/\.pbip$/i, ""));
+        if (!name) return;
+        body.new_name = name;
+      } else body.report = sel;
+      await api("link", body); toast("Привязано"); return load();
+    }
+  } catch (err) { if (!err.silent) toast(errText(err), true); }
+});
+
+document.querySelectorAll(".chip-filter[data-f]").forEach(c => c.onclick = () => {
+  filter = c.dataset.f;
+  document.querySelectorAll(".chip-filter[data-f]").forEach(x => x.classList.toggle("on", x === c));
+  render();
+});
+$("#q").oninput = () => S && render();
+$("#btnRefresh").onclick = () => load(true);
+$("#btnJournal").onclick = () => $("#drawer").classList.add("show");
+$("#btnCloseJ").onclick = () => $("#drawer").classList.remove("show");
+$("#btnSettings").onclick = settingsModal;
+$("#setupBtn").onclick = settingsModal;
+$("#btnArchive").onclick = () => api("open_path", { key: "archive" }).catch(e => toast(errText(e), true));
+$("#btnQuit").onclick = async () => {
+  if (!await confirmBox("Остановить приложение", "Приложение закроется. Запустить снова — «Запустить.bat».", "Остановить")) return;
+  await fetch("/api/shutdown", { method: "POST" }).catch(() => {});
+  document.body.innerHTML = '<div class="empty-note" style="padding-top:120px">Приложение остановлено. Окно можно закрыть.</div>';
+};
+
+load().then(() => {
+  // Deep links: #copy=<id>, #history=<id>, #settings
+  const m = location.hash.match(/^#(copy|history)=(.+)$/);
+  if (m && S) (m[1] === "copy" ? copyModal : historyModal)(decodeURIComponent(m[2]));
+  if (location.hash.startsWith("#settings")) {
+    settingsModal().then(() => {
+      const n = location.hash.match(/howto=(\d+)/);
+      if (n) { OPEN_HOWTO.add(+n[1]); drawSettings(); }
+    });
+  }
+});
+setInterval(() => { if (!$("#veil").classList.contains("show") && !document.hidden) load(); }, 10000);
+</script>
+</body>
+</html>

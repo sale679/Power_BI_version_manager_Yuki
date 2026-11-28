@@ -1,0 +1,172 @@
+"""Tests of Report Manager actions on fake PBIP projects."""
+
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import report_manager as rm  # noqa: E402
+
+
+def make_project(folder: Path, name: str, server: str = "dev") -> Path:
+    """Create a minimal PBIP project in folder."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{name}.pbip").write_text(
+        json.dumps({"artifacts": [{"report": {"path": f"{name}.Report"}}]}),
+        encoding="utf-8")
+    report = folder / f"{name}.Report"
+    (report / "definition").mkdir(parents=True)
+    (report / "definition" / "report.json").write_text("{}", "utf-8")
+    model = folder / f"{name}.SemanticModel" / "definition"
+    model.mkdir(parents=True)
+    (model / "expressions.tmdl").write_bytes(
+        b"\xef\xbb\xbfexpression Server = \"" + server.encode()
+        + b"\" meta [IsParameterQuery=true]\r\n")
+    cache = folder / f"{name}.SemanticModel" / ".pbi"
+    cache.mkdir()
+    (cache / "cache.abf").write_bytes(b"data")
+    return folder
+
+
+class ReportManagerTest(unittest.TestCase):
+    """End-to-end checks of the actions."""
+
+    def setUp(self) -> None:
+        self.base = Path(tempfile.mkdtemp(prefix="rm_test_"))
+        roots = {c: self.base / c for c in ("dev", "test", "prod")}
+        for path in roots.values():
+            path.mkdir()
+        rm.REGISTRY_FILE = self.base / "registry.json"
+        rm.apply_config({
+            "server_param": "Server",
+            "archive_root": str(self.base / "archive"),
+            "archive_keep": 2,
+            "envs": [
+                {"code": "DEV", "title": "Dev", "root": str(roots["dev"]),
+                 "server": "dev"},
+                {"code": "TEST", "title": "Test",
+                 "root": str(roots["test"]), "server": "dev"},
+                {"code": "PROD", "title": "Prod",
+                 "root": str(roots["prod"]), "server": "prodsrv",
+                 "prod": True},
+            ],
+        })
+        self.roots = roots
+        make_project(roots["dev"] / "Sales" / "pbip", "Sales")
+        rm.write_json(rm.REGISTRY_FILE, {"reports": [
+            {"id": "sales", "name": "Sales",
+             "instances": {"DEV": "Sales\\pbip"}}]})
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def instances(self) -> dict:
+        return rm.build_state()["reports"][0]["instances"]
+
+    def test_fix_version_renames_folder(self) -> None:
+        res = rm.act_fix_version({"report": "sales", "env": "DEV",
+                                  "version": "1.0"})
+        self.assertEqual(res["version"], "1.0")
+        inst = self.instances()["DEV"]
+        self.assertEqual(inst["status"], "ok")
+        self.assertTrue(inst["rel"].endswith("pbip Sales v1.0"))
+
+    def test_hash_ignores_server_and_local_cache(self) -> None:
+        src = self.roots["dev"] / "Sales" / "pbip"
+        before, _ = rm.project_hash(src)
+        rm.write_server(src, "other")
+        (src / "Sales.SemanticModel" / ".pbi" / "cache.abf").write_bytes(
+            b"changed")
+        after, _ = rm.project_hash(src)
+        self.assertEqual(before, after)
+        self.assertEqual(rm.read_server(src), "other")
+        raw = (src / "Sales.SemanticModel" / "definition"
+               / "expressions.tmdl").read_bytes()
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
+        self.assertIn(b"\r\n", raw)
+
+    def test_copy_sets_server_and_archives(self) -> None:
+        rm.act_fix_version({"report": "sales", "env": "DEV",
+                            "version": "1.0"})
+        res = rm.act_copy({"report": "sales", "from": "DEV",
+                           "targets": ["TEST", "PROD"]})
+        self.assertTrue(all(r["ok"] for r in res["results"]))
+        inst = self.instances()
+        self.assertEqual(inst["PROD"]["server"], "prodsrv")
+        self.assertEqual(inst["PROD"]["version"], "1.0")
+        self.assertEqual(inst["TEST"]["server"], "dev")
+
+        dev = rm.env_root("DEV") / inst["DEV"]["rel"]
+        (dev / "Sales.Report" / "definition" / "report.json").write_text(
+            '{"x": 1}', "utf-8")
+        self.assertEqual(self.instances()["DEV"]["status"], "changed")
+        rm.act_fix_version({"report": "sales", "env": "DEV",
+                            "version": "1.1"})
+        rm.act_copy({"report": "sales", "from": "DEV",
+                     "targets": ["TEST"]})
+        inst = self.instances()
+        self.assertEqual(inst["TEST"]["version"], "1.1")
+        self.assertEqual(inst["PROD"]["status"], "old")
+        archived = list((self.base / "archive" / "sales" / "TEST").iterdir())
+        self.assertEqual(len(archived), 1)
+
+    def test_duplicate_version_number_rejected(self) -> None:
+        rm.act_fix_version({"report": "sales", "env": "DEV",
+                            "version": "1.0"})
+        dev = rm.env_root("DEV") / self.instances()["DEV"]["rel"]
+        (dev / "Sales.pbip").write_text("{}", "utf-8")
+        with self.assertRaises(rm.AppError) as ctx:
+            rm.act_fix_version({"report": "sales", "env": "DEV",
+                                "version": "1.0"})
+        self.assertEqual(ctx.exception.code, "version_exists")
+
+    def test_copy_requires_version(self) -> None:
+        with self.assertRaises(rm.AppError) as ctx:
+            rm.act_copy({"report": "sales", "from": "DEV",
+                         "targets": ["TEST"]})
+        self.assertEqual(ctx.exception.code, "source_not_versioned")
+
+    def test_nonstandard_folder_gets_subfolder(self) -> None:
+        make_project(self.roots["test"] / "Sales", "Sales")
+        reg = rm.load_registry()
+        reg["reports"][0]["instances"]["TEST"] = "Sales"
+        rm.save_registry(reg)
+        rm.act_fix_version({"report": "sales", "env": "TEST",
+                            "version": "1.0"})
+        rel = self.instances()["TEST"]["rel"]
+        self.assertEqual(Path(rel).parent.name, "Sales")
+        self.assertTrue(Path(rel).name.startswith("pbip Sales v1.0"))
+
+    def test_autolink_groups_by_pbip_name(self) -> None:
+        make_project(self.roots["test"] / "S" / "pbip", "Sales")
+        make_project(self.roots["prod"] / "Other", "Finance")
+        res = rm.act_autolink({})
+        self.assertEqual(res["linked"], 2)
+        reps = {r["name"]: r for r in rm.load_registry()["reports"]}
+        self.assertIn("TEST", reps["Sales"]["instances"])
+        self.assertIn("PROD", reps["Finance"]["instances"])
+
+    def test_validate_config(self) -> None:
+        with self.assertRaises(rm.AppError):
+            rm.validate_config({"envs": []})
+        with self.assertRaises(rm.AppError):
+            rm.validate_config({"envs": [{"code": "a b", "title": "x"}]})
+        cfg = rm.validate_config({"envs": [
+            {"code": "prod", "title": "P", "kind": "network",
+             "host": "srv.lan", "share": "Reports"}]})
+        self.assertEqual(cfg["envs"][0]["root"], "\\\\srv.lan\\Reports")
+        self.assertEqual(cfg["envs"][0]["code"], "PROD")
+
+    def test_unconfigured_env_is_skipped(self) -> None:
+        rm.apply_config({"envs": [{"code": "DEV", "title": "Dev",
+                                   "root": ""}]})
+        state = rm.build_state()
+        self.assertFalse(state["envs"][0]["configured"])
+        self.assertEqual(state["reports"][0]["instances"], {})
+
+
+if __name__ == "__main__":
+    unittest.main()

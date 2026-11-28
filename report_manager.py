@@ -1,0 +1,1167 @@
+"""Report Manager: versions and environments of Power BI PBIP reports.
+
+Local web app (Python stdlib only). Scans environment folders, tracks
+report versions by content hash in registry.json, renames project
+folders to "pbip <name> v<version>", copies a fixed version to other
+environments (archiving the previous copy) and switches the server
+parameter inside the semantic model.
+
+Settings live in config.json (created from config.example.json on the
+first start, editable in the app). User-facing texts are in
+static/index.html; the backend returns codes.
+"""
+
+import getpass
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Optional
+
+__version__ = "1.1.0"
+
+APP_DIR = Path(__file__).resolve().parent
+CONFIG_FILE = APP_DIR / "config.json"
+CONFIG_EXAMPLE = APP_DIR / "config.example.json"
+REGISTRY_FILE = APP_DIR / "registry.json"
+STATIC_DIR = APP_DIR / "static"
+LOG_FILE = APP_DIR / "report_manager.log"
+
+TMP_PREFIX = ".rm_tmp_"
+FOLDER_PREFIX = "pbip"
+VERSION_RE = re.compile(r"^\d+(\.\d+){0,2}$")
+FOLDER_VERSION_RE = re.compile(r"\sv(\d+(?:\.\d+){0,2})\s*$", re.I)
+BAD_CHARS_RE = re.compile(r'[<>:"/\\|?*]')
+ENV_CODE_RE = re.compile(r"^[A-Z0-9_]{1,12}$")
+ENV_KINDS = ("local", "network", "manual")
+PROJECT_SUFFIXES = (".pbip", ".semanticmodel", ".report")
+PROJECT_EXTRA = (".gitignore", ".pbi")
+JOURNAL_KEEP = 500
+OPEN_CHECK_SECONDS = 8
+
+log = logging.getLogger("report_manager")
+
+
+class AppError(Exception):
+    """Error shown to the user; the text is chosen by code in the UI."""
+
+    def __init__(self, error_code: str, /, **params: Any) -> None:
+        super().__init__(error_code)
+        self.code = error_code
+        self.params = params
+
+
+# --------------------------------------------------------------- config
+
+def load_json(path: Path) -> dict:
+    """Read a JSON file (UTF-8, optional BOM)."""
+    with open(path, encoding="utf-8-sig") as fh:
+        return json.load(fh)
+
+
+def write_json(path: Path, data: Any) -> None:
+    """Write JSON atomically."""
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+CONFIG: dict = {}
+ENVS: dict = {}
+ENV_ORDER: list = []
+SERVER_RE = re.compile("$^")
+ARCHIVE_ROOT = APP_DIR / "archive"
+ARCHIVE_DIR_NAME = "_archive"
+LOCK = threading.RLock()
+
+
+def network_root(env: dict) -> str:
+    """UNC path of a network environment: \\\\host\\share[\\subfolder]."""
+    host = str(env.get("host", "")).strip().strip("\\")
+    share = str(env.get("share", "")).strip().strip("\\")
+    if not host or not share:
+        return ""
+    return "\\\\" + host + "\\" + share
+
+
+def normalize_env(env: dict) -> dict:
+    """Fill defaults of an environment and compute its root."""
+    out = {
+        "code": str(env.get("code", "")).strip().upper(),
+        "title": str(env.get("title", "")).strip(),
+        "kind": env.get("kind") or (
+            "manual" if env.get("manual_transfer") else "local"),
+        "root": str(env.get("root", "")).strip(),
+        "server": str(env.get("server", "")).strip(),
+        "prod": bool(env.get("prod", False)),
+    }
+    for key in ("host", "share", "server_path", "account"):
+        out[key] = str(env.get(key, "")).strip()
+    if out["kind"] == "network":
+        out["root"] = network_root(out)
+    return out
+
+
+def apply_config(cfg: dict) -> None:
+    """Make a config dictionary active."""
+    global SERVER_RE, ARCHIVE_ROOT, ARCHIVE_DIR_NAME
+    envs = [normalize_env(e) for e in cfg.get("envs", [])]
+    CONFIG.clear()
+    CONFIG.update(cfg)
+    CONFIG["envs"] = envs
+    ENVS.clear()
+    ENVS.update({e["code"]: e for e in envs})
+    ENV_ORDER[:] = [e["code"] for e in envs]
+    param = str(cfg.get("server_param") or "Server")
+    SERVER_RE = re.compile(
+        r'(expression\s+' + re.escape(param) + r'\s*=\s*")([^"]*)(")')
+    archive = str(cfg.get("archive_root") or "").strip()
+    ARCHIVE_ROOT = Path(archive) if archive else APP_DIR / "archive"
+    ARCHIVE_DIR_NAME = str(cfg.get("archive_dir_name") or "_archive")
+
+
+def load_config() -> None:
+    """Read config.json; create it from the example on the first start."""
+    if not CONFIG_FILE.exists():
+        base = (load_json(CONFIG_EXAMPLE) if CONFIG_EXAMPLE.exists()
+                else {"envs": []})
+        write_json(CONFIG_FILE, base)
+    apply_config(load_json(CONFIG_FILE))
+
+
+def validate_config(cfg: dict) -> dict:
+    """Check a config sent by the settings screen."""
+    envs = [normalize_env(e) for e in cfg.get("envs", [])]
+    if not envs:
+        raise AppError("cfg_no_envs")
+    seen = set()
+    for env in envs:
+        if not ENV_CODE_RE.match(env["code"]):
+            raise AppError("cfg_bad_code", code=env["code"])
+        if env["code"] in seen:
+            raise AppError("cfg_dup_code", code=env["code"])
+        seen.add(env["code"])
+        if not env["title"]:
+            raise AppError("cfg_no_title", code=env["code"])
+        if env["kind"] not in ENV_KINDS:
+            raise AppError("cfg_bad_kind", code=env["code"])
+        if env["kind"] == "network" and not env["root"]:
+            raise AppError("cfg_no_host", code=env["code"])
+        if '"' in env["server"]:
+            raise AppError("bad_server", value=env["server"])
+    try:
+        keep = max(1, int(cfg.get("archive_keep", 10)))
+    except (TypeError, ValueError) as exc:
+        raise AppError("cfg_bad_keep") from exc
+    return {
+        "port": int(cfg.get("port") or CONFIG.get("port") or 8765),
+        "server_param": str(cfg.get("server_param") or "").strip()
+        or "Server",
+        "archive_root": str(cfg.get("archive_root") or "").strip(),
+        "archive_dir_name": str(cfg.get("archive_dir_name") or "").strip()
+        or "_archive",
+        "archive_keep": keep,
+        "envs": envs,
+    }
+
+
+def now_iso() -> str:
+    """Local time as ISO string (seconds)."""
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def stamp() -> str:
+    """Timestamp for folder names."""
+    return datetime.now().strftime("%Y-%m-%d_%H%M%S")
+
+
+def load_registry() -> dict:
+    """Read the registry and fill missing sections."""
+    reg = load_json(REGISTRY_FILE) if REGISTRY_FILE.exists() else {}
+    for key, empty in (("reports", []), ("versions", {}),
+                       ("prod_transfers", {}), ("ignored", {}),
+                       ("journal", [])):
+        reg.setdefault(key, empty)
+    return reg
+
+
+def save_registry(reg: dict) -> None:
+    """Write the registry atomically."""
+    reg["journal"] = reg["journal"][-JOURNAL_KEEP:]
+    write_json(REGISTRY_FILE, reg)
+
+
+def journal(reg: dict, action: str, report: str = "", env: str = "",
+            **data: Any) -> None:
+    """Append an entry to the action journal."""
+    reg["journal"].append({"time": now_iso(), "action": action,
+                           "report": report, "env": env, "data": data})
+    log.info("%s %s %s %s", action, report, env, data)
+
+
+def find_report(reg: dict, report_id: str) -> dict:
+    """Report by id or AppError."""
+    for rep in reg["reports"]:
+        if rep["id"] == report_id:
+            return rep
+    raise AppError("report_not_found", report=report_id)
+
+
+def env_root(env: str) -> Path:
+    """Root folder of a configured environment or AppError."""
+    if env not in ENVS:
+        raise AppError("env_not_found", env=env)
+    root = ENVS[env]["root"]
+    if not root:
+        raise AppError("env_not_configured", env=env)
+    return Path(root)
+
+
+def version_key(ver: str) -> tuple:
+    """Sort key for "1.2.3"."""
+    return tuple(int(p) for p in ver.split("."))
+
+
+def safe_name(name: str) -> str:
+    """Name usable as a Windows folder name."""
+    return BAD_CHARS_RE.sub("_", name).strip().rstrip(".")
+
+
+def folder_name(rep: dict, ver: str) -> str:
+    """Project folder name for a version."""
+    return f"{FOLDER_PREFIX} {safe_name(rep['name'])} v{ver}"
+
+
+def new_report_id(reg: dict, name: str) -> str:
+    """Unique id for a new report."""
+    base = re.sub(r"\W+", "_", name.lower()).strip("_") or "report"
+    ids = {r["id"] for r in reg["reports"]}
+    rid, n = base, 2
+    while rid in ids:
+        rid, n = f"{base}_{n}", n + 1
+    return rid
+
+
+# ------------------------------------------------------------ hashing
+
+_DIGEST_CACHE: dict = {}
+
+
+def _file_digest(path: Path, normalize: bool) -> bytes:
+    """SHA-256 of a file; server value masked in expressions.tmdl."""
+    st = path.stat()
+    key = (str(path), st.st_size, st.st_mtime_ns, normalize,
+           SERVER_RE.pattern)
+    cached = _DIGEST_CACHE.get(key)
+    if cached is not None:
+        return cached
+    data = path.read_bytes()
+    if normalize:
+        text = data.decode("utf-8", errors="surrogateescape")
+        text = SERVER_RE.sub(r'\1<server>\3', text)
+        data = text.encode("utf-8", errors="surrogateescape")
+    digest = hashlib.sha256(data).digest()
+    _DIGEST_CACHE[key] = digest
+    return digest
+
+
+def project_hash(root: Path) -> tuple[str, float]:
+    """Content hash of a PBIP folder and latest file mtime.
+
+    Local Desktop files (.pbi folders: cache, local settings) are
+    ignored, and the server parameter value is masked, so copies of one
+    version in different environments get the same hash.
+    """
+    sha = hashlib.sha256()
+    latest = 0.0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d.lower() != ".pbi")
+        for name in sorted(filenames):
+            path = Path(dirpath) / name
+            rel = path.relative_to(root).as_posix().lower()
+            sha.update(rel.encode("utf-8") + b"\0")
+            sha.update(_file_digest(path,
+                                    name.lower() == "expressions.tmdl"))
+            latest = max(latest, path.stat().st_mtime)
+    return sha.hexdigest(), latest
+
+
+def _expression_files(root: Path) -> list[Path]:
+    """expressions.tmdl files of all semantic models in a project."""
+    return sorted(root.glob("*.SemanticModel/definition/expressions.tmdl"))
+
+
+def read_server(root: Path) -> Optional[str]:
+    """Server parameter value or None."""
+    for path in _expression_files(root):
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        match = SERVER_RE.search(text)
+        if match:
+            return match.group(2)
+    return None
+
+
+def write_server(root: Path, value: str) -> int:
+    """Set the server parameter; keeps BOM and line endings."""
+    changed = 0
+    for path in _expression_files(root):
+        raw = path.read_bytes()
+        bom = raw.startswith(b"\xef\xbb\xbf")
+        text = raw[3:].decode("utf-8") if bom else raw.decode("utf-8")
+        new_text, count = SERVER_RE.subn(
+            lambda m: m.group(1) + value + m.group(3), text)
+        if count:
+            changed += count
+            if new_text != text:
+                data = new_text.encode("utf-8")
+                path.write_bytes((b"\xef\xbb\xbf" if bom else b"") + data)
+    return changed
+
+
+# ------------------------------------------------- Power BI Desktop
+
+_OPEN_STATE = {"cmd": [], "titles": [], "checked": 0.0}
+_PS_OPEN = (
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+    "$r=@(Get-CimInstance Win32_Process -Filter \"Name='PBIDesktop.exe'\""
+    " | ForEach-Object {"
+    "$p=Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue;"
+    "@{cmd=[string]$_.CommandLine;title=[string]$p.MainWindowTitle}});"
+    "ConvertTo-Json -InputObject $r -Compress"
+)
+
+
+def _refresh_open_state() -> None:
+    """Ask Windows which reports Power BI Desktop has open.
+
+    A window started by double-click carries the file path in its
+    command line. For a window without a path (report opened via
+    File > Open) only its title is known: that gives "maybe".
+    """
+    if os.name != "nt":
+        return
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", _PS_OPEN],
+            capture_output=True, timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        procs = json.loads(res.stdout.decode("utf-8-sig") or "[]")
+        cmds, titles = [], []
+        for proc in procs or []:
+            cmd = (proc.get("cmd") or "").lower()
+            if ".pbip" in cmd or ".pbix" in cmd:
+                cmds.append(cmd)
+            elif proc.get("title"):
+                titles.append(proc["title"].lower())
+        _OPEN_STATE["cmd"] = cmds
+        _OPEN_STATE["titles"] = titles
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        log.warning("open check failed: %s", exc)
+    _OPEN_STATE["checked"] = time.time()
+
+
+def _open_watcher() -> None:
+    """Background loop for the Desktop check."""
+    while True:
+        _refresh_open_state()
+        time.sleep(OPEN_CHECK_SECONDS)
+
+
+def open_status(root: Path, pbip: str) -> str:
+    """"yes" (opened from this folder), "maybe" (same name) or "no"."""
+    folder = str(root).lower().rstrip("\\") + "\\"
+    if any(folder in cmd for cmd in _OPEN_STATE["cmd"]):
+        return "yes"
+    stem = Path(pbip).stem.lower()
+    if stem and any(stem in title for title in _OPEN_STATE["titles"]):
+        return "maybe"
+    return "no"
+
+
+# ------------------------------------------------------------ scanning
+
+def scan_env(env: str) -> dict[str, str]:
+    """PBIP projects of an environment: relative folder -> .pbip name."""
+    found: dict[str, str] = {}
+    if not ENVS.get(env, {}).get("root"):
+        return found
+    root = env_root(env)
+    if not root.is_dir():
+        return found
+    for dirpath, dirnames, filenames in os.walk(root):
+        pbips = sorted(f for f in filenames if f.lower().endswith(".pbip"))
+        if pbips:
+            rel = str(Path(dirpath).relative_to(root))
+            if rel != ".":
+                found[rel] = pbips[0]
+            dirnames[:] = []
+            continue
+        dirnames[:] = [
+            d for d in dirnames
+            if not d.startswith(".")
+            and d != ARCHIVE_DIR_NAME
+            and Path(dirpath, d) != ARCHIVE_ROOT
+            and not d.lower().endswith((".semanticmodel", ".report"))
+        ]
+    return found
+
+
+def _latest(versions: list[dict]) -> Optional[dict]:
+    """Highest version entry."""
+    if not versions:
+        return None
+    return max(versions, key=lambda v: version_key(v["version"]))
+
+
+def _instance_info(env: str, rel: str, pbip: str,
+                   versions: list[dict]) -> dict:
+    """Status of one report copy in one environment."""
+    root = env_root(env) / rel
+    digest, mtime = project_hash(root)
+    match = next((v for v in versions if v["hash"] == digest), None)
+    latest = _latest(versions)
+    label_match = FOLDER_VERSION_RE.search(root.name)
+    label = label_match.group(1) if label_match else None
+    server = read_server(root)
+    want = ENVS[env]["server"]
+    if match is None:
+        status = "changed" if versions else "new"
+    elif latest and match["version"] == latest["version"]:
+        status = "ok"
+    else:
+        status = "old"
+    return {
+        "exists": True,
+        "rel": rel,
+        "path": str(root),
+        "pbip": pbip,
+        "hash": digest[:12],
+        "mtime": datetime.fromtimestamp(mtime).isoformat(
+            timespec="seconds") if mtime else None,
+        "version": match["version"] if match else None,
+        "status": status,
+        "label": label,
+        "label_ok": match is None or label == match["version"],
+        "server": server,
+        "server_ok": server is None or not want or server == want,
+        "open": open_status(root, pbip),
+    }
+
+
+def _relink_guess(rel: str, found: dict, reg: dict,
+                  env: str) -> Optional[str]:
+    """New folder of a copy renamed outside the app, if unambiguous."""
+    taken = {r["instances"].get(env) for r in reg["reports"]}
+    parent = str(Path(rel).parent).lower()
+    old_label = FOLDER_VERSION_RE.sub("", Path(rel).name).lower()
+    cands = [
+        r for r in found
+        if r not in taken and str(Path(r).parent).lower() == parent
+        and Path(r).name.lower().startswith(FOLDER_PREFIX)
+        and (old_label.startswith(FOLDER_PREFIX)
+             or Path(r).name.lower() == old_label)
+    ]
+    return cands[0] if len(cands) == 1 else None
+
+
+def _scan_all() -> dict[str, dict[str, str]]:
+    """Projects of all environments; an unreachable one gives {}."""
+    out = {}
+    for env in ENV_ORDER:
+        try:
+            out[env] = scan_env(env)
+        except OSError as exc:
+            log.warning("scan %s failed: %s", env, exc)
+            out[env] = {}
+    return out
+
+
+def build_state() -> dict:
+    """Everything the UI shows on one screen."""
+    with LOCK:
+        reg = load_registry()
+        projects = _scan_all()
+        assigned: set = set()
+        dirty = False
+        for rep in reg["reports"]:
+            for env, rel in list(rep["instances"].items()):
+                if env not in projects or rel in projects[env]:
+                    assigned.add((env, rel))
+                    continue
+                guess = _relink_guess(rel, projects[env], reg, env)
+                if guess:
+                    rep["instances"][env] = guess
+                    assigned.add((env, guess))
+                    journal(reg, "relinked", rep["id"], env,
+                            old=rel, new=guess)
+                    dirty = True
+        if dirty:
+            save_registry(reg)
+
+        reports = []
+        for rep in reg["reports"]:
+            versions = reg["versions"].get(rep["id"], [])
+            instances = {}
+            for env, rel in rep["instances"].items():
+                if env not in ENVS or not ENVS[env]["root"]:
+                    continue
+                if rel in projects[env]:
+                    instances[env] = _instance_info(
+                        env, rel, projects[env][rel], versions)
+                else:
+                    instances[env] = {"exists": False, "rel": rel,
+                                      "path": str(env_root(env) / rel)}
+            reports.append({
+                "id": rep["id"],
+                "name": rep["name"],
+                "latest": _latest(versions),
+                "versions": sorted(versions,
+                                   key=lambda v: version_key(v["version"]),
+                                   reverse=True),
+                "instances": instances,
+                "prod": reg["prod_transfers"].get(rep["id"], []),
+            })
+
+        unassigned = []
+        for env in ENV_ORDER:
+            ignored = set(reg["ignored"].get(env, []))
+            for rel, pbip in projects[env].items():
+                if (env, rel) in assigned or rel in ignored:
+                    continue
+                unassigned.append({"env": env, "rel": rel, "pbip": pbip})
+
+        envs = []
+        for env in CONFIG["envs"]:
+            root = env["root"]
+            envs.append(dict(env, configured=bool(root),
+                             reachable=bool(root) and Path(root).is_dir(),
+                             manual=env["kind"] == "manual"))
+        return {
+            "envs": envs,
+            "reports": reports,
+            "unassigned": unassigned,
+            "journal": list(reversed(reg["journal"][-80:])),
+            "now": now_iso(),
+            "version": __version__,
+        }
+
+
+# ----------------------------------------------------------- actions
+
+def _instance_path(rep: dict, env: str) -> Path:
+    """Existing folder of a report copy or AppError."""
+    rel = rep["instances"].get(env)
+    if not rel:
+        raise AppError("no_instance", report=rep["name"], env=env)
+    path = env_root(env) / rel
+    if not path.is_dir():
+        raise AppError("folder_missing", path=str(path))
+    return path
+
+
+def _ensure_closed(path: Path, force: bool) -> None:
+    """Refuse to touch a report open in Desktop."""
+    pbips = list(path.glob("*.pbip"))
+    state = open_status(path, pbips[0].name if pbips else "")
+    if state == "yes" or (state == "maybe" and not force):
+        raise AppError("report_open" if state == "yes" else "maybe_open",
+                       path=str(path))
+
+
+def _is_project_item(child: Path) -> bool:
+    name = child.name.lower()
+    return name.endswith(PROJECT_SUFFIXES) or name in PROJECT_EXTRA
+
+
+def _rename_to_version(rep: dict, env: str, ver: str) -> str:
+    """Rename the project folder to "pbip <name> v<ver>"; new rel."""
+    path = _instance_path(rep, env)
+    target = folder_name(rep, ver)
+    root = env_root(env)
+    if path.name.lower().startswith(FOLDER_PREFIX):
+        new = path.with_name(target)
+        if new == path:
+            return rep["instances"][env]
+        if new.exists():
+            raise AppError("target_exists", path=str(new))
+        try:
+            path.rename(new)
+        except OSError as exc:
+            raise AppError("rename_failed", path=str(path),
+                           detail=str(exc)) from exc
+    else:
+        # Project files lie directly in the report folder: move them
+        # into a versioned subfolder, as in the other environments.
+        children = list(path.iterdir())
+        if not all(_is_project_item(c) for c in children):
+            raise AppError("nonstandard_folder", path=str(path))
+        new = path / target
+        new.mkdir()
+        moved = []
+        try:
+            for child in children:
+                child.rename(new / child.name)
+                moved.append(child)
+        except OSError as exc:
+            for child in moved:
+                (new / child.name).rename(child)
+            new.rmdir()
+            raise AppError("rename_failed", path=str(path),
+                           detail=str(exc)) from exc
+    rel = str(new.relative_to(root))
+    rep["instances"][env] = rel
+    return rel
+
+
+def act_fix_version(body: dict) -> dict:
+    """Register the current content of a copy as a version."""
+    with LOCK:
+        reg = load_registry()
+        rep = find_report(reg, body["report"])
+        env = body["env"]
+        path = _instance_path(rep, env)
+        _ensure_closed(path, bool(body.get("force")))
+        digest, _ = project_hash(path)
+        versions = reg["versions"].setdefault(rep["id"], [])
+        known = next((v for v in versions if v["hash"] == digest), None)
+        if known:
+            ver = known["version"]
+        else:
+            ver = str(body.get("version", "")).strip().lstrip("vV")
+            if not VERSION_RE.match(ver):
+                raise AppError("bad_version", version=ver)
+            if any(v["version"] == ver for v in versions):
+                raise AppError("version_exists", version=ver)
+            versions.append({"version": ver, "hash": digest,
+                             "date": now_iso(), "env": env,
+                             "comment": str(body.get("comment", ""))})
+        rel = _rename_to_version(rep, env, ver)
+        journal(reg, "version_reused" if known else "version_fixed",
+                rep["id"], env, version=ver, rel=rel,
+                comment=str(body.get("comment", "")))
+        save_registry(reg)
+        return {"version": ver, "reused": bool(known)}
+
+
+def act_rename(body: dict) -> dict:
+    """Bring the folder name in line with the detected version."""
+    with LOCK:
+        reg = load_registry()
+        rep = find_report(reg, body["report"])
+        env = body["env"]
+        path = _instance_path(rep, env)
+        _ensure_closed(path, bool(body.get("force")))
+        digest, _ = project_hash(path)
+        versions = reg["versions"].get(rep["id"], [])
+        known = next((v for v in versions if v["hash"] == digest), None)
+        if not known:
+            raise AppError("source_not_versioned")
+        rel = _rename_to_version(rep, env, known["version"])
+        journal(reg, "renamed", rep["id"], env,
+                version=known["version"], rel=rel)
+        save_registry(reg)
+        return {"rel": rel}
+
+
+def archive_base(env: str) -> Path:
+    """Archive root for an environment.
+
+    An environment on another volume (e.g. a network share of the
+    production server) keeps its archive on that volume: moving the old
+    copy is then a rename, not a copy over the network plus delete.
+    """
+    root = env_root(env)
+    if root.drive.lower() != ARCHIVE_ROOT.drive.lower():
+        return root / ARCHIVE_DIR_NAME
+    return ARCHIVE_ROOT
+
+
+def _prune_archive(report_id: str, env: str) -> None:
+    """Keep only the newest archive copies."""
+    folder = archive_base(env) / report_id / env
+    if not folder.is_dir():
+        return
+    copies = sorted((p for p in folder.iterdir() if p.is_dir()),
+                    key=lambda p: p.name, reverse=True)
+    for old in copies[int(CONFIG.get("archive_keep", 10)):]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def _copy_one(reg: dict, rep: dict, ver: dict, src: Path,
+              env: str, force: bool) -> dict:
+    """Copy a version into one environment, archiving the old copy."""
+    root = env_root(env)
+    root.mkdir(parents=True, exist_ok=True)
+    old_rel = rep["instances"].get(env)
+    old = root / old_rel if old_rel else None
+    if old is not None and not old.is_dir():
+        old = None
+    if old is not None:
+        _ensure_closed(old, force)
+    nonstandard = (old is not None
+                   and not old.name.lower().startswith(FOLDER_PREFIX))
+    if old is None:
+        parent = root / safe_name(rep["name"])
+    elif nonstandard:
+        parent = old
+    else:
+        parent = old.parent
+    final = parent / folder_name(rep, ver["version"])
+    if final.exists() and final != old:
+        raise AppError("target_exists", path=str(final))
+
+    tmp = root / f"{TMP_PREFIX}{stamp()}"
+    try:
+        shutil.copytree(src, tmp)
+        if ENVS[env]["server"]:
+            write_server(tmp, ENVS[env]["server"])
+        digest, _ = project_hash(tmp)
+        if digest != ver["hash"]:
+            raise AppError("verify_failed", env=env)
+    except AppError:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    except OSError as exc:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise AppError("copy_failed", env=env, detail=str(exc)) from exc
+
+    archived = None
+    if old is not None:
+        archived = (archive_base(env) / rep["id"] / env
+                    / f"{stamp()} {old.name}")
+        archived.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.move(str(old), str(archived))
+        except OSError as exc:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise AppError("archive_failed", path=str(old),
+                           detail=str(exc)) from exc
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+        os.rename(tmp, final)
+    except OSError as exc:
+        if archived is not None and not old.exists():
+            shutil.move(str(archived), str(old))
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise AppError("replace_failed", path=str(final),
+                       detail=str(exc)) from exc
+
+    rep["instances"][env] = str(final.relative_to(root))
+    _prune_archive(rep["id"], env)
+    if ENVS[env]["kind"] == "manual":
+        reg["prod_transfers"].setdefault(rep["id"], []).append(
+            {"version": ver["version"], "prepared": now_iso(),
+             "confirmed": None})
+    journal(reg, "copied", rep["id"], env, version=ver["version"],
+            path=str(final),
+            archived=str(archived) if archived else None)
+    return {"env": env, "ok": True, "path": str(final),
+            "archived": str(archived) if archived else None}
+
+
+def act_copy(body: dict) -> dict:
+    """Copy the version of a source copy to the chosen environments."""
+    with LOCK:
+        reg = load_registry()
+        rep = find_report(reg, body["report"])
+        src_env = body["from"]
+        src = _instance_path(rep, src_env)
+        digest, _ = project_hash(src)
+        versions = reg["versions"].get(rep["id"], [])
+        ver = next((v for v in versions if v["hash"] == digest), None)
+        if ver is None:
+            raise AppError("source_not_versioned")
+        results = []
+        for env in body.get("targets", []):
+            if env == src_env or env not in ENVS:
+                continue
+            try:
+                results.append(_copy_one(reg, rep, ver, src, env,
+                                         bool(body.get("force"))))
+            except AppError as exc:
+                results.append({"env": env, "ok": False,
+                                "code": exc.code, "params": exc.params})
+            save_registry(reg)
+        return {"version": ver["version"], "results": results}
+
+
+def act_server(body: dict) -> dict:
+    """Switch the server parameter of a copy."""
+    with LOCK:
+        reg = load_registry()
+        rep = find_report(reg, body["report"])
+        env = body["env"]
+        value = str(body["value"]).strip()
+        if not value or '"' in value:
+            raise AppError("bad_server", value=value)
+        path = _instance_path(rep, env)
+        before = read_server(path)
+        if not write_server(path, value):
+            raise AppError("no_server_param", path=str(path))
+        journal(reg, "server", rep["id"], env, old=before, new=value)
+        save_registry(reg)
+        return {"server": value}
+
+
+def act_link(body: dict) -> dict:
+    """Attach a found project folder to a report (or a new one)."""
+    with LOCK:
+        reg = load_registry()
+        env, rel = body["env"], body["rel"]
+        if body.get("new_name"):
+            name = str(body["new_name"]).strip()
+            rep = {"id": new_report_id(reg, name), "name": name,
+                   "instances": {}}
+            reg["reports"].append(rep)
+        else:
+            rep = find_report(reg, body["report"])
+        for other in reg["reports"]:
+            if other["instances"].get(env) == rel:
+                del other["instances"][env]
+        rep["instances"][env] = rel
+        ign = reg["ignored"].get(env, [])
+        if rel in ign:
+            ign.remove(rel)
+        journal(reg, "linked", rep["id"], env, rel=rel)
+        save_registry(reg)
+        return {"report": rep["id"]}
+
+
+def act_autolink(body: dict) -> dict:
+    """Group found folders into reports by the .pbip file name.
+
+    A folder joins the report that already has a copy with the same
+    .pbip name, otherwise a new report is created. Ambiguous folders
+    (two with one name in one environment) stay unassigned.
+    """
+    with LOCK:
+        reg = load_registry()
+        projects = _scan_all()
+        by_stem: dict[str, dict] = {}
+        for rep in reg["reports"]:
+            for env, rel in rep["instances"].items():
+                pbip = projects.get(env, {}).get(rel)
+                if pbip:
+                    by_stem.setdefault(Path(pbip).stem.lower(), rep)
+        taken = {(e, r) for rep in reg["reports"]
+                 for e, r in rep["instances"].items()}
+        free: dict[tuple, list] = {}
+        for env in ENV_ORDER:
+            ignored = set(reg["ignored"].get(env, []))
+            for rel, pbip in projects[env].items():
+                if (env, rel) in taken or rel in ignored:
+                    continue
+                free.setdefault((Path(pbip).stem.lower(), env), []).append(
+                    (rel, Path(pbip).stem))
+        linked = 0
+        for (stem, env), items in sorted(free.items()):
+            if len(items) != 1:
+                continue
+            rel, title = items[0]
+            rep = by_stem.get(stem)
+            if rep is None:
+                rep = {"id": new_report_id(reg, title), "name": title,
+                       "instances": {}}
+                reg["reports"].append(rep)
+                by_stem[stem] = rep
+            if env in rep["instances"]:
+                continue
+            rep["instances"][env] = rel
+            journal(reg, "linked", rep["id"], env, rel=rel)
+            linked += 1
+        save_registry(reg)
+        return {"linked": linked}
+
+
+def act_unlink(body: dict) -> dict:
+    """Detach a copy from a report (files are not touched)."""
+    with LOCK:
+        reg = load_registry()
+        rep = find_report(reg, body["report"])
+        rel = rep["instances"].pop(body["env"], None)
+        journal(reg, "unlinked", rep["id"], body["env"], rel=rel)
+        save_registry(reg)
+        return {}
+
+
+def act_rename_report(body: dict) -> dict:
+    """Change the display name of a report (folders are not touched)."""
+    with LOCK:
+        reg = load_registry()
+        rep = find_report(reg, body["report"])
+        name = str(body.get("name", "")).strip()
+        if not name:
+            raise AppError("bad_name")
+        old, rep["name"] = rep["name"], name
+        journal(reg, "report_renamed", rep["id"], old=old, new=name)
+        save_registry(reg)
+        return {}
+
+
+def act_delete_report(body: dict) -> dict:
+    """Remove a report without copies from the list."""
+    with LOCK:
+        reg = load_registry()
+        rep = find_report(reg, body["report"])
+        if rep["instances"]:
+            raise AppError("report_has_copies")
+        reg["reports"].remove(rep)
+        journal(reg, "report_deleted", rep["id"], name=rep["name"])
+        save_registry(reg)
+        return {}
+
+
+def act_ignore(body: dict) -> dict:
+    """Hide a found project folder from the list."""
+    with LOCK:
+        reg = load_registry()
+        ign = reg["ignored"].setdefault(body["env"], [])
+        if body["rel"] not in ign:
+            ign.append(body["rel"])
+        journal(reg, "ignored", "", body["env"], rel=body["rel"])
+        save_registry(reg)
+        return {}
+
+
+def act_prod_confirm(body: dict) -> dict:
+    """Mark that a prepared package was moved to its server by hand."""
+    with LOCK:
+        reg = load_registry()
+        rep = find_report(reg, body["report"])
+        items = reg["prod_transfers"].setdefault(rep["id"], [])
+        ver = str(body["version"])
+        entry = next((t for t in reversed(items)
+                      if t["version"] == ver and not t["confirmed"]), None)
+        if entry is None:
+            entry = {"version": ver, "prepared": None, "confirmed": None}
+            items.append(entry)
+        entry["confirmed"] = now_iso()
+        journal(reg, "prod_confirmed", rep["id"], body.get("env", ""),
+                version=ver)
+        save_registry(reg)
+        return {}
+
+
+def act_open(body: dict) -> dict:
+    """Open the folder in Explorer or the report in Desktop."""
+    with LOCK:
+        reg = load_registry()
+        rep = find_report(reg, body["report"])
+        path = _instance_path(rep, body["env"])
+    if body.get("what") == "report":
+        pbips = list(path.glob("*.pbip"))
+        if not pbips:
+            raise AppError("folder_missing", path=str(path))
+        os.startfile(pbips[0])
+    else:
+        os.startfile(path)
+    return {}
+
+
+def act_open_path(body: dict) -> dict:
+    """Open an environment root or an archive in Explorer."""
+    key = str(body.get("key"))
+    if key == "archive":
+        path = ARCHIVE_ROOT
+    elif key.startswith("archive:"):
+        path = archive_base(key.split(":", 1)[1])
+    else:
+        path = env_root(key)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        os.startfile(path)
+    except OSError as exc:
+        raise AppError("path_unreachable", path=str(path),
+                       detail=str(exc)) from exc
+    return {}
+
+
+def act_get_config(body: dict) -> dict:
+    """Current settings plus facts about this computer."""
+    try:
+        ips = sorted({
+            a for a in socket.gethostbyname_ex(socket.gethostname())[2]
+            if not a.startswith("127.")})
+    except OSError:
+        ips = []
+    domain = os.environ.get("USERDOMAIN", "")
+    user = getpass.getuser()
+    return {
+        "config": CONFIG,
+        "info": {
+            "computer": socket.gethostname(),
+            "user": f"{domain}\\{user}" if domain else user,
+            "ips": ips,
+            "app_dir": str(APP_DIR),
+            "archive_default": str(APP_DIR / "archive"),
+            "version": __version__,
+        },
+    }
+
+
+def act_save_config(body: dict) -> dict:
+    """Validate, save and apply settings from the settings screen."""
+    with LOCK:
+        cfg = validate_config(body.get("config") or {})
+        old_port = CONFIG.get("port")
+        write_json(CONFIG_FILE, cfg)
+        apply_config(cfg)
+        reg = load_registry()
+        journal(reg, "config_saved", envs=[e["code"] for e in cfg["envs"]])
+        save_registry(reg)
+        return {"restart": cfg["port"] != old_port}
+
+
+def act_test_path(body: dict) -> dict:
+    """Check that a folder exists, is writable, and count reports in it."""
+    env = normalize_env(body.get("env") or {})
+    root = env["root"]
+    if not root:
+        return {"ok": False, "code": "path_empty"}
+    path = Path(root)
+    try:
+        if not path.is_dir():
+            return {"ok": False, "code": "path_not_found", "path": root}
+        probe = path / f"{TMP_PREFIX}probe_{os.getpid()}.txt"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        count = 0
+        for _dirpath, dirnames, filenames in os.walk(path):
+            if any(f.lower().endswith(".pbip") for f in filenames):
+                count += 1
+                dirnames[:] = []
+            else:
+                dirnames[:] = [d for d in dirnames
+                               if not d.startswith(".")
+                               and d != ARCHIVE_DIR_NAME]
+        return {"ok": True, "path": root, "reports": count}
+    except PermissionError as exc:
+        return {"ok": False, "code": "path_no_write", "path": root,
+                "detail": str(exc)}
+    except OSError as exc:
+        return {"ok": False, "code": "path_unreachable", "path": root,
+                "detail": str(exc)}
+
+
+ACTIONS = {
+    "fix_version": act_fix_version,
+    "rename": act_rename,
+    "copy": act_copy,
+    "server": act_server,
+    "link": act_link,
+    "autolink": act_autolink,
+    "unlink": act_unlink,
+    "rename_report": act_rename_report,
+    "delete_report": act_delete_report,
+    "ignore": act_ignore,
+    "prod_confirm": act_prod_confirm,
+    "open": act_open,
+    "open_path": act_open_path,
+    "get_config": act_get_config,
+    "save_config": act_save_config,
+    "test_path": act_test_path,
+}
+
+
+# ---------------------------------------------------------------- http
+
+class Handler(BaseHTTPRequestHandler):
+    """Static page + JSON API on localhost."""
+
+    server_version = "ReportManager/" + __version__
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        log.debug(fmt, *args)
+
+    def _send(self, code: int, payload: Any,
+              ctype: str = "application/json; charset=utf-8") -> None:
+        data = (payload if isinstance(payload, bytes)
+                else json.dumps(payload, ensure_ascii=False).encode())
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self) -> None:
+        if self.path.split("#")[0] in ("/", "/index.html"):
+            page = (STATIC_DIR / "index.html").read_bytes()
+            self._send(200, page, "text/html; charset=utf-8")
+        elif self.path == "/api/state":
+            try:
+                self._send(200, build_state())
+            except Exception as exc:  # noqa: BLE001 - shown in the UI
+                log.exception("state failed")
+                self._send(500, {"code": "internal", "params":
+                                 {"detail": str(exc)}})
+        else:
+            self._send(404, {"code": "not_found", "params": {}})
+
+    def do_POST(self) -> None:
+        # Only same-origin requests from the app page are accepted.
+        origin = self.headers.get("Origin")
+        host = self.headers.get("Host", "")
+        if origin and origin.split("//", 1)[-1] != host:
+            self._send(403, {"code": "forbidden", "params": {}})
+            return
+        name = self.path.removeprefix("/api/")
+        if name == "shutdown":
+            self._send(200, {})
+            threading.Thread(target=self.server.shutdown,
+                             daemon=True).start()
+            return
+        action = ACTIONS.get(name)
+        if action is None:
+            self._send(404, {"code": "not_found", "params": {}})
+            return
+        try:
+            size = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(size) or b"{}")
+            self._send(200, action(body))
+        except AppError as exc:
+            self._send(400, {"code": exc.code, "params": exc.params})
+        except Exception as exc:  # noqa: BLE001 - shown in the UI
+            log.exception("action %s failed", name)
+            self._send(500, {"code": "internal",
+                             "params": {"detail": str(exc)}})
+
+
+def main() -> None:
+    """Start the server and open the browser."""
+    logging.basicConfig(
+        filename=LOG_FILE,
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        encoding="utf-8",
+    )
+    load_config()
+    port = int(CONFIG.get("port") or 8765)
+    url = f"http://127.0.0.1:{port}/"
+    try:
+        httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError:
+        webbrowser.open(url)  # already running
+        return
+    threading.Thread(target=_open_watcher, daemon=True).start()
+    log.info("started %s on %s", __version__, url)
+    if "--no-browser" not in sys.argv:
+        webbrowser.open(url)
+    httpd.serve_forever()
+    log.info("stopped")
+
+
+if __name__ == "__main__":
+    main()

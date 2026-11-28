@@ -1,0 +1,16 @@
+# Local settings and data of each computer
+config.json
+registry.json
+*.tmp
+*.log
+
+# Python
+__pycache__/
+*.pyc
+
+# Default archive next to the app
+archive/
+
+# IDE
+.idea/
+.vscode/

@@ -1,0 +1,33 @@
+{
+  "port": 8765,
+  "server_param": "Server",
+  "archive_root": "",
+  "archive_dir_name": "_archive",
+  "archive_keep": 10,
+  "envs": [
+    {
+      "code": "DEV",
+      "title": "Разработка",
+      "kind": "local",
+      "root": "",
+      "server": "",
+      "prod": false
+    },
+    {
+      "code": "TEST",
+      "title": "Тест",
+      "kind": "local",
+      "root": "",
+      "server": "",
+      "prod": false
+    },
+    {
+      "code": "PROD",
+      "title": "Прод",
+      "kind": "local",
+      "root": "",
+      "server": "",
+      "prod": true
+    }
+  ]
+}
