@@ -379,6 +379,7 @@ table.codes td:first-child { font-family: Consolas, monospace; white-space: nowr
   <div class="board"><div class="grid" id="grid"><div class="empty-note">Загрузка…</div></div></div>
 
   <div id="unassignedBox"></div>
+  <div id="archivedBox"></div>
   <div class="muted" style="margin-top:24px;text-align:center" id="footer"></div>
 </div>
 
@@ -422,6 +423,10 @@ const ERR = {
   no_server_param: "В модели нет параметра сервера (имя параметра — в «Настройках»).",
   bad_name: "Пустое название.",
   report_has_copies: "У отчёта есть копии — сначала отвяжите их.",
+  confirm_word: p => `Для удаления введите слово «${p.word}».`,
+  move_failed: p => `Не удалось переместить папку — скорее всего, она открыта в Desktop или Проводнике. Ничего не изменено.\n${p.path}\n${p.detail}`,
+  already_archived: "Отчёт уже в архиве.",
+  not_archived: "Отчёта нет в архиве.",
   path_unreachable: p => `Папка недоступна: ${p.path}${p.detail ? "\n" + p.detail : ""}`,
   cfg_no_envs: "Нужна хотя бы одна среда.",
   cfg_bad_code: p => `Код среды «${p.code}»: только латинские буквы, цифры и _, до 12 символов.`,
@@ -471,7 +476,10 @@ const ICON = {
   x: '<svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>',
   up: '<svg class="i" viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg>',
   down: '<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>',
-  wand: '<svg class="i" viewBox="0 0 24 24"><path d="M15 4V2M15 10V8M11 6h2M17 6h2M3 21l12-12"/></svg>'
+  wand: '<svg class="i" viewBox="0 0 24 24"><path d="M15 4V2M15 10V8M11 6h2M17 6h2M3 21l12-12"/></svg>',
+  box: '<svg class="i" viewBox="0 0 24 24"><path d="M3 7h18v13H3zM3 7l2-4h14l2 4M10 12h4"/></svg>',
+  trash: '<svg class="i" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
+  undo: '<svg class="i" viewBox="0 0 24 24"><path d="M9 14L4 9l5-5M4 9h11a5 5 0 0 1 0 10h-3"/></svg>'
 };
 
 /* per-viewer preference: hidden reports */
@@ -562,13 +570,17 @@ function render() {
       <div class="ractions">
         <button class="btn sm primary" data-act="copy" data-r="${esc(r.id)}">${ICON.copy}Копировать…</button>
         <button class="btn sm" data-act="history" data-r="${esc(r.id)}">История</button>
-        ${Object.keys(r.instances).length ? "" : `<button class="btn sm danger" data-act="delrep" data-r="${esc(r.id)}">Удалить</button>`}
+        ${Object.keys(r.instances).length
+          ? `<button class="btn sm" data-act="archrep" data-r="${esc(r.id)}" title="Убрать копии из всех сред в архив отчётов — можно вернуть">${ICON.box}В архив</button>
+             <button class="btn sm danger" data-act="removerep" data-r="${esc(r.id)}" title="Удалить папки отчёта во всех средах">${ICON.trash}Удалить</button>`
+          : `<button class="btn sm danger" data-act="delrep" data-r="${esc(r.id)}">Удалить</button>`}
       </div></div>`;
     for (const e of S.envs) h += `<div class="cell">${cell(r, e)}</div>`;
   }
   g.innerHTML = h;
   renderPicker();
   renderUnassigned();
+  renderArchived();
   renderJournal();
 }
 
@@ -897,11 +909,98 @@ function renderUnassigned() {
       </div></div>`).join("")}</div>`;
 }
 
+/* ---------- archived reports (bottom of the page) ---------- */
+function renderArchived() {
+  const box = $("#archivedBox");
+  const list = S.archived || [];
+  if (!list.length) { box.innerHTML = ""; return; }
+  box.innerHTML = `<h2 style="color:var(--muted)">${ICON.box}Архив отчётов (${list.length})
+      <button class="btn sm" data-act="openroot" data-key="reports_archive">${ICON.folder}Открыть папку</button></h2>
+    <div class="sub" style="margin:-4px 0 10px">Отчёты, убранные из работы. Их папки не видны в средах; можно вернуть на прежние места или удалить навсегда.</div>
+    <div class="cards">${list.map(a => `<div class="card" style="opacity:.92">
+      <b>${esc(a.name)}</b>${a.latest ? ` <span class="muted">· последняя v${esc(a.latest.version)}</span>` : ""}
+      <div class="muted">в архиве с ${fmtDate(a.date)}${a.comment ? ` — ${esc(a.comment)}` : ""}</div>
+      <div class="p">${a.items.map(it => `${envTag(it.env)} ${esc(it.rel)}${it.exists ? "" : ' <span class="b-missing">— папки нет</span>'}`).join("<br>") || '<span class="muted">папок не было</span>'}</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="btn sm primary" data-act="restorerep" data-r="${esc(a.id)}">${ICON.undo}Вернуть</button>
+        ${a.items.filter(it => it.exists).slice(0, 1).map(it => `<button class="btn sm" data-act="openroot" data-key="stored:${esc(it.stored)}">${ICON.folder}Папка</button>`).join("")}
+        <button class="btn sm danger" data-act="removerep" data-r="${esc(a.id)}">${ICON.trash}Удалить навсегда</button>
+      </div></div>`).join("")}</div>`;
+}
+
+function anyRep(id) {
+  return S.reports.find(r => r.id === id) || (S.archived || []).find(a => a.id === id);
+}
+
+async function archiveModal(id) {
+  const r = S.reports.find(x => x.id === id);
+  const items = S.envs.map(e => [e, r.instances[e.code]]).filter(([, i]) => i && i.exists);
+  const open = items.filter(([, i]) => i.open === "yes");
+  openModal(`<h3>Убрать «${esc(r.name)}» в архив</h3>
+    <p class="lead">Папки отчёта переедут из всех сред в архив отчётов и пропадут из таблицы. Внизу страницы появится
+      раздел «Архив отчётов» — оттуда отчёт можно вернуть на прежние места.</p>
+    ${open.length ? `<div class="alert">Отчёт открыт в Power BI Desktop (${open.map(([e]) => esc(e.code)).join(", ")}) — сохраните и закройте его.</div>` : ""}
+    <div class="flabel">Что переедет — ${items.length} ${plural(items.length, "папка", "папки", "папок")}</div>
+    <div class="cblock" style="margin-bottom:12px">${items.map(([e, i]) => `${esc(e.code)}: ${esc(i.path)}`).join("\n") || "папок нет — отчёт просто уйдёт в архив"}</div>
+    <div class="field"><label>Почему (необязательно)</label><input type="text" id="aCmt" placeholder="Например: заменён отчётом «Операційний департамент»"></div>
+    <div class="foot"><button class="btn" id="aNo">Отмена</button><button class="btn primary" id="aYes">${ICON.box}В архив</button></div>`);
+  $("#aNo").onclick = closeModal;
+  $("#aYes").onclick = async () => {
+    $("#aYes").disabled = true;
+    try {
+      const res = await api("archive_report", { report: id, comment: $("#aCmt").value.trim() });
+      closeModal();
+      toast(`В архиве: «${r.name}», папок ${res.moved}`);
+      load();
+    } catch (e) { $("#aYes").disabled = false; if (!e.silent) toast(errText(e), true); }
+  };
+}
+
+async function removeModal(id) {
+  const a = (S.archived || []).find(x => x.id === id);
+  const r = a ? null : S.reports.find(x => x.id === id);
+  const name = (a || r).name;
+  const paths = a
+    ? a.items.filter(it => it.exists).map(it => [it.env, it.stored])
+    : S.envs.map(e => [e.code, r.instances[e.code]]).filter(([, i]) => i && i.exists).map(([c, i]) => [c, i.path]);
+  const prodEnvs = paths.filter(([c]) => envOf(c).prod).map(([c]) => c);
+  const word = "Удалить";
+  openModal(`<h3 style="color:var(--bad)">${ICON.trash} Удалить «${esc(name)}» навсегда</h3>
+    <div class="result err" style="margin:12px 0">
+      <b>Это нельзя отменить.</b> Папки отчёта будут удалены с диска${a ? " из архива" : " во всех средах"}, вместе с архивом прежних
+      версий и историей версий в приложении. В корзину Windows они не попадают.
+      ${prodEnvs.length ? `<br><br><b>Среди них рабочий прод: ${prodEnvs.map(esc).join(", ")}.</b>` : ""}
+    </div>
+    ${a ? "" : `<div class="alert info">Если отчёт может ещё пригодиться — лучше <button class="link" id="dArch"><b>убрать в архив</b></button>: его можно будет вернуть.</div>`}
+    <div class="flabel">Будут удалены — ${paths.length} ${plural(paths.length, "папка", "папки", "папок")}</div>
+    <div class="cblock" style="margin-bottom:6px">${paths.map(([c, p]) => `${esc(c)}: ${esc(p)}`).join("\n") || "папок на диске нет — отчёт просто уйдёт из списка"}</div>
+    <div class="muted" style="margin-bottom:14px">Папки уровнем выше удаляются, только если после этого в них ничего не осталось.</div>
+    <div class="field"><label>Чтобы подтвердить, введите слово <b>${word}</b></label><input type="text" id="dWord" autocomplete="off"></div>
+    <div class="foot"><button class="btn" id="dNo">Отмена</button><button class="btn danger" id="dYes" disabled>${ICON.trash}Удалить навсегда</button></div>`);
+  const ok = () => $("#dWord").value.trim().toLowerCase() === word.toLowerCase();
+  $("#dWord").oninput = () => { $("#dYes").disabled = !ok(); };
+  $("#dWord").onkeydown = ev => { if (ev.key === "Enter" && ok()) $("#dYes").click(); };
+  $("#dWord").focus();
+  $("#dNo").onclick = closeModal;
+  if ($("#dArch")) $("#dArch").onclick = () => archiveModal(id);
+  $("#dYes").onclick = async () => {
+    if (!ok()) return;
+    $("#dYes").disabled = true;
+    try {
+      const res = await api("remove_report", { report: id, confirm: $("#dWord").value.trim() });
+      closeModal();
+      toast(`Удалён «${name}»: папок ${res.removed.length}` +
+        (res.kept.length ? `\nОставлены непустые папки:\n${res.kept.join("\n")}` : ""));
+      load();
+    } catch (e) { $("#dYes").disabled = false; if (!e.silent) toast(errText(e), true); }
+  };
+}
+
 const J = {
   version_fixed: d => `Зафиксирована версия <b>v${esc(d.version)}</b>${d.comment ? ` — ${esc(d.comment)}` : ""}`,
   version_reused: d => `Папка приведена к версии <b>v${esc(d.version)}</b>`,
   renamed: d => `Папка переименована под <b>v${esc(d.version)}</b>`,
-  copied: d => `Скопирована <b>v${esc(d.version)}</b>${d.archived ? "; прежняя копия — в архиве" : ""}`,
+  copied: d => `Скопирована <b>v${esc(d.version)}</b>${d.backup ? `; бэкап прежней копии — «${esc(d.backup.split("\\").pop())}»` : d.archived ? "; прежняя копия — в архиве" : ""}${(d.pruned || []).length ? `; удалено старых бэкапов: ${d.pruned.length}` : ""}`,
   server: d => `Сервер: ${esc(d.old)} → <b>${esc(d.new)}</b>`,
   linked: d => `Привязана папка ${esc(d.rel)}`,
   unlinked: d => `Отвязана папка ${esc(d.rel)}`,
@@ -910,6 +1009,9 @@ const J = {
   prod_confirmed: d => `Перенесена на сервер <b>v${esc(d.version)}</b>`,
   report_renamed: d => `Отчёт переименован: ${esc(d.old)} → <b>${esc(d.new)}</b>`,
   report_deleted: d => `Отчёт удалён из списка: ${esc(d.name)}`,
+  report_archived: d => `Отчёт «${esc(d.name)}» убран в архив (${esc((d.envs || []).join(", "))})`,
+  report_restored: d => `Отчёт «${esc(d.name)}» возвращён из архива (${esc((d.envs || []).join(", "))})`,
+  report_removed: d => `Отчёт «${esc(d.name)}» удалён с диска${d.from_archive ? " (из архива)" : ""}: папок ${(d.removed || []).length}`,
   code_pushed: d => `Код отправлен: ветка <b>${esc(d.branch)}</b>${d.sha ? `, коммит ${esc(d.sha.slice(0, 8))} (${d.files} файл.) — ${esc(d.message)}` : ""}`,
   code_pulled: d => `Код подтянут: ${esc((d.old || "").slice(0, 8))} → <b>${esc((d.new || "").slice(0, 8))}</b> (${esc(d.branch)})`,
   config_saved: d => `Сохранены настройки (${esc((d.envs || []).join(", "))})`
@@ -1093,6 +1195,8 @@ function readSettingsForm() {
   CFG.server_param = $("#sParam").value;
   CFG.archive_root = $("#sArch").value;
   CFG.archive_keep = $("#sKeep").value;
+  CFG.backup_keep = $("#sBackupKeep").value;
+  CFG.reports_archive_root = $("#sRepArch").value;
   CFG.repo_url = $("#sRepo").value;
   CFG.schema_compare = { schemas: $("#sCmpSchemas").value, ignore: $("#sCmpIgnore").value };
   document.querySelectorAll("[data-ef]").forEach(el => {
@@ -1139,6 +1243,7 @@ function drawSettings() {
         <div class="c4"><span class="flabel">Сервер внутри отчёта</span><input type="text" data-ei="${k}" data-ef="server" value="${esc(e.server || "")}" placeholder="пусто — не менять"></div>
         <div class="c8" style="display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap">
           <label class="check"><input type="checkbox" data-ei="${k}" data-ef="prod" ${e.prod ? "checked" : ""}> Рабочий прод — спрашивать подтверждение</label>
+          <label class="check" title="Перед заменой текущая копия переименовывается в «… backup ГГГГ-ММ-ДД» в той же папке"><input type="checkbox" data-ei="${k}" data-ef="backup" ${e.backup ? "checked" : ""}> Бэкап рядом перед заменой</label>
           <div class="grow"></div>
           <button class="btn sm" data-sact="test" data-ei="${k}">${ICON.check}Проверить</button>
           ${kind === "network" ? `<button class="btn sm" data-sact="howto" data-ei="${k}">${OPEN_HOWTO.has(k) ? "Скрыть инструкцию" : "Как подключить"}</button>` : ""}
@@ -1161,6 +1266,10 @@ function drawSettings() {
       <div class="c6"><span class="flabel">Папка архива прежних копий</span><input type="text" id="sArch" value="${esc(CFG.archive_root || "")}" placeholder="${esc(INFO.archive_default)}">
         <div class="muted" style="margin-top:4px">пусто — рядом с приложением. Для сетевой среды архив лежит на том же сервере.</div></div>
       <div class="c2"><span class="flabel">Хранить копий</span><input type="text" id="sKeep" value="${esc(CFG.archive_keep ?? 10)}"></div>
+      <div class="c12"><span class="flabel">Хранить бэкапов рядом с копией (для сред с галочкой «Бэкап рядом»)</span><input type="text" id="sBackupKeep" value="${esc(CFG.backup_keep ?? 5)}" style="max-width:120px">
+        <div class="muted" style="margin-top:4px">прежняя копия становится папкой «… backup ГГГГ-ММ-ДД» рядом с отчётом; самые старые удаляются, когда бэкапов больше этого числа</div></div>
+      <div class="c12"><span class="flabel">Папка архива отчётов (убранных из работы)</span><input type="text" id="sRepArch" value="${esc(CFG.reports_archive_root || "")}" placeholder="${esc(INFO.reports_archive_default || "")}">
+        <div class="muted" style="margin-top:4px">сюда переезжают отчёты по кнопке «В архив». Для сетевой среды — папка «${esc(CFG.reports_archive_dir_name || "_archived_reports")}» на том же сервере.</div></div>
       <div class="c12"><span class="flabel">Ссылка на репозиторий приложения (кнопка Gitea вверху)</span><input type="text" id="sRepo" value="${esc(CFG.repo_url || "")}" placeholder="http://git.example.lan:3000/user/report-manager">
         <div class="muted" style="margin-top:4px">пусто — кнопка скрыта</div></div>
     </div>
@@ -1312,7 +1421,7 @@ document.addEventListener("click", async ev => {
     } catch (e) { out.className = "testres err"; out.textContent = errText(e); }
     return;
   } else if (act === "add") {
-    CFG.envs.push({ code: "", title: "", kind: "local", root: "", server: "", prod: false });
+    CFG.envs.push({ code: "", title: "", kind: "local", root: "", server: "", prod: false, backup: false });
   } else if (act === "del") {
     const e = CFG.envs[k];
     if (SAVED_CODES.has(e.code) && !await confirmBox("Удалить среду",
@@ -1376,6 +1485,16 @@ document.addEventListener("click", async ev => {
     if (act === "delrep") {
       if (!await confirmBox("Удалить отчёт", `Убрать «${esc(repName(r))}» из списка? У него нет копий; история версий останется в журнале.`, "Удалить")) return;
       await api("delete_report", { report: r }); return load();
+    }
+    if (act === "archrep") return archiveModal(r);
+    if (act === "removerep") return removeModal(r);
+    if (act === "restorerep") {
+      const a = anyRep(r);
+      if (!await confirmBox("Вернуть из архива",
+        `Вернуть «${esc(a.name)}» на прежние места?<br><br>${a.items.map(it => `${envTag(it.env)} ${esc(it.rel)}`).join("<br>")}`, "Вернуть")) return;
+      const res = await api("restore_report", { report: r });
+      toast(`Возвращено папок: ${res.restored}` + (res.skipped.length ? `\nНет среды в настройках: ${res.skipped.join(", ")} — остались в архиве` : ""));
+      return load();
     }
     if (act === "unlink") {
       if (!await confirmBox("Отвязать", "Убрать эту среду у отчёта? Файлы не трогаются.", "Отвязать")) return;

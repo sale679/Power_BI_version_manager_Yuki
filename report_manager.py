@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = APP_DIR / "config.json"
@@ -42,6 +42,10 @@ TMP_PREFIX = ".rm_tmp_"
 FOLDER_PREFIX = "pbip"
 VERSION_RE = re.compile(r"^\d+(\.\d+){0,2}$")
 FOLDER_VERSION_RE = re.compile(r"\sv(\d+(?:\.\d+){0,2})\s*$", re.I)
+# "<folder> backup 2026-11-29" or "<folder> backup 2026-11-29 (2)"
+BACKUP_RE = re.compile(
+    r"^(?P<base>.+?) backup (?P<date>\d{4}-\d{2}-\d{2})(?: \((?P<n>\d+)\))?$",
+    re.I)
 BAD_CHARS_RE = re.compile(r'[<>:"/\\|?*]')
 ENV_CODE_RE = re.compile(r"^[A-Z0-9_]{1,12}$")
 ENV_KINDS = ("local", "network", "manual")
@@ -84,6 +88,10 @@ ENV_ORDER: list = []
 SERVER_RE = re.compile("$^")
 ARCHIVE_ROOT = APP_DIR / "archive"
 ARCHIVE_DIR_NAME = "_archive"
+REPORTS_ARCHIVE_ROOT = APP_DIR / "archived_reports"
+REPORTS_ARCHIVE_DIR_NAME = "_archived_reports"
+DELETE_WORD = "Удалить"
+DEL_PREFIX = ".rm_del_"
 LOCK = threading.RLock()
 
 
@@ -107,6 +115,8 @@ def normalize_env(env: dict) -> dict:
         "server": str(env.get("server", "")).strip(),
         "prod": bool(env.get("prod", False)),
     }
+    # Back up the current copy next to it before replacing (default: prod).
+    out["backup"] = bool(env.get("backup", out["prod"]))
     for key in ("host", "share", "server_path", "account"):
         out[key] = str(env.get(key, "")).strip()
     if out["kind"] == "network":
@@ -117,6 +127,7 @@ def normalize_env(env: dict) -> dict:
 def apply_config(cfg: dict) -> None:
     """Make a config dictionary active."""
     global SERVER_RE, ARCHIVE_ROOT, ARCHIVE_DIR_NAME
+    global REPORTS_ARCHIVE_ROOT, REPORTS_ARCHIVE_DIR_NAME
     envs = [normalize_env(e) for e in cfg.get("envs", [])]
     CONFIG.clear()
     CONFIG.update(cfg)
@@ -131,6 +142,11 @@ def apply_config(cfg: dict) -> None:
     archive = str(cfg.get("archive_root") or "").strip()
     ARCHIVE_ROOT = Path(archive) if archive else APP_DIR / "archive"
     ARCHIVE_DIR_NAME = str(cfg.get("archive_dir_name") or "_archive")
+    rep_archive = str(cfg.get("reports_archive_root") or "").strip()
+    REPORTS_ARCHIVE_ROOT = (Path(rep_archive) if rep_archive
+                            else APP_DIR / "archived_reports")
+    REPORTS_ARCHIVE_DIR_NAME = str(cfg.get("reports_archive_dir_name")
+                                   or "_archived_reports")
 
 
 def load_config() -> None:
@@ -166,6 +182,10 @@ def validate_config(cfg: dict) -> dict:
         keep = max(1, int(cfg.get("archive_keep", 10)))
     except (TypeError, ValueError) as exc:
         raise AppError("cfg_bad_keep") from exc
+    try:
+        backup_keep = max(1, int(cfg.get("backup_keep", 5)))
+    except (TypeError, ValueError) as exc:
+        raise AppError("cfg_bad_keep") from exc
     return {
         "port": int(cfg.get("port") or CONFIG.get("port") or 8765),
         "server_param": str(cfg.get("server_param") or "").strip()
@@ -174,6 +194,12 @@ def validate_config(cfg: dict) -> dict:
         "archive_dir_name": str(cfg.get("archive_dir_name") or "").strip()
         or "_archive",
         "archive_keep": keep,
+        "backup_keep": backup_keep,
+        "reports_archive_root": str(cfg.get("reports_archive_root")
+                                    or "").strip(),
+        "reports_archive_dir_name": str(
+            cfg.get("reports_archive_dir_name") or "").strip()
+        or "_archived_reports",
         "repo_url": _safe_url(cfg.get("repo_url")),
         "envs": envs,
         "dwh": [normalize_dwh(s) for s in cfg.get("dwh", [])
@@ -947,8 +973,9 @@ def scan_env(env: str) -> dict[str, str]:
         dirnames[:] = [
             d for d in dirnames
             if not d.startswith(".")
-            and d != ARCHIVE_DIR_NAME
-            and Path(dirpath, d) != ARCHIVE_ROOT
+            and not BACKUP_RE.match(d)
+            and d not in (ARCHIVE_DIR_NAME, REPORTS_ARCHIVE_DIR_NAME)
+            and Path(dirpath, d) not in (ARCHIVE_ROOT, REPORTS_ARCHIVE_ROOT)
             and not d.lower().endswith((".semanticmodel", ".report"))
         ]
     return found
@@ -1046,9 +1073,12 @@ def build_state() -> dict:
         if dirty:
             save_registry(reg)
 
-        reports = []
+        reports, archived = [], []
         for rep in reg["reports"]:
             versions = reg["versions"].get(rep["id"], [])
+            if rep.get("archived"):
+                archived.append(_archived_info(rep, versions))
+                continue
             instances = {}
             for env, rel in rep["instances"].items():
                 if env not in ENVS or not ENVS[env]["root"]:
@@ -1087,6 +1117,7 @@ def build_state() -> dict:
         return {
             "envs": envs,
             "reports": reports,
+            "archived": archived,
             "unassigned": unassigned,
             "journal": list(reversed(reg["journal"][-80:])),
             "now": now_iso(),
@@ -1238,6 +1269,38 @@ def _prune_archive(report_id: str, env: str) -> None:
         shutil.rmtree(old, ignore_errors=True)
 
 
+def _backup_label(name: str) -> str:
+    """Folder name without version, to match backups of one report."""
+    return FOLDER_VERSION_RE.sub("", name).strip().lower()
+
+
+def _backup_path(old: Path) -> Path:
+    """Free sibling name "<folder> backup YYYY-MM-DD[ (n)]"."""
+    base = f"{old.name} backup {datetime.now():%Y-%m-%d}"
+    path, n = old.with_name(base), 2
+    while path.exists():
+        path, n = old.with_name(f"{base} ({n})"), n + 1
+    return path
+
+
+def _prune_backups(folder: Path, name: str) -> list[str]:
+    """Keep the newest backups of one report in a folder (FIFO)."""
+    label = _backup_label(name)
+    found = []
+    for child in folder.iterdir():
+        match = BACKUP_RE.match(child.name)
+        if (match and child.is_dir()
+                and _backup_label(match.group("base")) == label):
+            found.append(((match.group("date"), child.stat().st_mtime,
+                           int(match.group("n") or 1)), child))
+    found.sort(key=lambda item: item[0], reverse=True)
+    removed = []
+    for _, old in found[int(CONFIG.get("backup_keep", 5)):]:
+        shutil.rmtree(old, onerror=_force_remove)
+        removed.append(str(old))
+    return removed
+
+
 def _copy_one(reg: dict, rep: dict, ver: dict, src: Path,
               env: str, force: bool) -> dict:
     """Copy a version into one environment, archiving the old copy."""
@@ -1277,12 +1340,20 @@ def _copy_one(reg: dict, rep: dict, ver: dict, src: Path,
         raise AppError("copy_failed", env=env, detail=str(exc)) from exc
 
     archived = None
+    backup = bool(ENVS[env].get("backup"))
     if old is not None:
-        archived = (archive_base(env) / rep["id"] / env
-                    / f"{stamp()} {old.name}")
+        if backup:
+            # Backup in the same folder, next to the current copy.
+            archived = _backup_path(old)
+        else:
+            archived = (archive_base(env) / rep["id"] / env
+                        / f"{stamp()} {old.name}")
         archived.parent.mkdir(parents=True, exist_ok=True)
         try:
             shutil.move(str(old), str(archived))
+            if backup:
+                # Backup time drives the FIFO order within one day.
+                os.utime(archived)
         except OSError as exc:
             shutil.rmtree(tmp, ignore_errors=True)
             raise AppError("archive_failed", path=str(old),
@@ -1298,16 +1369,26 @@ def _copy_one(reg: dict, rep: dict, ver: dict, src: Path,
                        detail=str(exc)) from exc
 
     rep["instances"][env] = str(final.relative_to(root))
-    _prune_archive(rep["id"], env)
+    pruned = []
+    if archived is not None and backup:
+        try:
+            pruned = _prune_backups(archived.parent, old.name)
+        except OSError as exc:
+            log.warning("backup prune %s failed: %s", archived.parent, exc)
+    else:
+        _prune_archive(rep["id"], env)
     if ENVS[env]["kind"] == "manual":
         reg["prod_transfers"].setdefault(rep["id"], []).append(
             {"version": ver["version"], "prepared": now_iso(),
              "confirmed": None})
     journal(reg, "copied", rep["id"], env, version=ver["version"],
             path=str(final),
-            archived=str(archived) if archived else None)
+            archived=str(archived) if archived and not backup else None,
+            backup=str(archived) if archived and backup else None,
+            pruned=pruned)
     return {"env": env, "ok": True, "path": str(final),
-            "archived": str(archived) if archived else None}
+            "archived": str(archived) if archived and not backup else None,
+            "backup": str(archived) if archived and backup else None}
 
 
 def act_copy(body: dict) -> dict:
@@ -1462,6 +1543,223 @@ def act_delete_report(body: dict) -> dict:
         return {}
 
 
+# ------------------------------------------- report archive and removal
+
+def reports_archive_base(env: str) -> Path:
+    """Where archived reports of an environment are kept.
+
+    Same rule as for version archives: an environment on another volume
+    (network share) keeps them on that volume, so archiving is a rename.
+    """
+    root = env_root(env)
+    if root.drive.lower() != REPORTS_ARCHIVE_ROOT.drive.lower():
+        return root / REPORTS_ARCHIVE_DIR_NAME
+    return REPORTS_ARCHIVE_ROOT
+
+
+def _archived_info(rep: dict, versions: list[dict]) -> dict:
+    """Archived report for the UI."""
+    arch = rep["archived"]
+    items = []
+    for env, item in arch.get("items", {}).items():
+        items.append({"env": env, "rel": item["rel"],
+                      "stored": item["stored"],
+                      "exists": Path(item["stored"]).is_dir()})
+    return {"id": rep["id"], "name": rep["name"], "date": arch.get("date"),
+            "comment": arch.get("comment", ""), "latest": _latest(versions),
+            "items": items}
+
+
+def _prune_empty_parents(path: Path, stop: Path) -> list[str]:
+    """Remove empty folders above path up to stop (exclusive).
+
+    Returns the first parent that was kept because it is not empty.
+    """
+    kept = []
+    stop_s = str(stop).lower().rstrip("\\")
+    parent = path.parent
+    while (str(parent).lower().startswith(stop_s + "\\")
+           and str(parent).lower().rstrip("\\") != stop_s):
+        try:
+            parent.rmdir()
+        except OSError:
+            if parent.is_dir():
+                kept.append(str(parent))
+            break
+        parent = parent.parent
+    return kept
+
+
+def _force_remove(func: Any, path: str, _exc: Any) -> None:
+    """rmtree helper: clear the read-only flag and retry."""
+    os.chmod(path, 0o666)
+    func(path)
+
+
+def _check_confirm(body: dict) -> None:
+    """The user must type the confirmation word."""
+    if str(body.get("confirm", "")).strip().lower() != DELETE_WORD.lower():
+        raise AppError("confirm_word", word=DELETE_WORD)
+
+
+def _move_all(moves: list[tuple[Path, Path]]) -> None:
+    """Move folders one by one; on a failure put the moved ones back."""
+    done = []
+    try:
+        for src, dst in moves:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(src, dst)
+            done.append((src, dst))
+    except OSError as exc:
+        for src, dst in reversed(done):
+            try:
+                os.rename(dst, src)
+            except OSError:
+                log.exception("rollback of %s failed", dst)
+        raise AppError("move_failed", path=str(src),
+                       detail=str(exc)) from exc
+
+
+def _remove_folders(folders: list[tuple[Path, Path]]) -> tuple[list, list]:
+    """Delete folders (path, stop for empty-parent cleanup).
+
+    Every folder is first renamed next to itself: a folder open in
+    Desktop or Explorer fails here, before anything is deleted.
+    """
+    tag = stamp()
+    pairs = [(path, path.with_name(f"{DEL_PREFIX}{tag}_{i}"))
+             for i, (path, _stop) in enumerate(folders)]
+    _move_all(pairs)
+    removed, kept = [], []
+    for (path, stop), (_src, tmp) in zip(folders, pairs):
+        shutil.rmtree(tmp, onerror=_force_remove)
+        removed.append(str(path))
+        kept += _prune_empty_parents(path, stop)
+    return removed, kept
+
+
+def _archive_stop(stored: Path, rel: str) -> Path:
+    """Archive base of a stored copy: <base>/<stamp name>/<env>/<rel>."""
+    return stored.parents[len(Path(rel).parts) + 1]
+
+
+def act_archive_report(body: dict) -> dict:
+    """Move every copy of a report into the reports archive."""
+    with LOCK:
+        reg = load_registry()
+        rep = find_report(reg, body["report"])
+        if rep.get("archived"):
+            raise AppError("already_archived")
+        tag = f"{stamp()} {safe_name(rep['name'])}"
+        moves, items = [], {}
+        for env, rel in rep["instances"].items():
+            if env not in ENVS or not ENVS[env]["root"]:
+                continue
+            path = env_root(env) / rel
+            if not path.is_dir():
+                continue
+            _ensure_closed(path, bool(body.get("force")))
+            dst = reports_archive_base(env) / tag / env / rel
+            if dst.exists():
+                raise AppError("target_exists", path=str(dst))
+            moves.append((path, dst, env))
+            items[env] = {"rel": rel, "stored": str(dst)}
+        _move_all([(src, dst) for src, dst, _env in moves])
+        kept = []
+        for src, _dst, env in moves:
+            kept += _prune_empty_parents(src, env_root(env))
+        rep["archived"] = {"date": now_iso(), "items": items,
+                           "comment": str(body.get("comment", "")).strip()}
+        rep["instances"] = {}
+        journal(reg, "report_archived", rep["id"], name=rep["name"],
+                envs=sorted(items), kept=kept)
+        save_registry(reg)
+        return {"moved": len(moves), "kept": kept}
+
+
+def act_restore_report(body: dict) -> dict:
+    """Bring an archived report back to its environment folders."""
+    with LOCK:
+        reg = load_registry()
+        rep = find_report(reg, body["report"])
+        arch = rep.get("archived")
+        if not arch:
+            raise AppError("not_archived")
+        moves, instances, skipped = [], {}, []
+        for env, item in arch.get("items", {}).items():
+            stored = Path(item["stored"])
+            if env not in ENVS or not ENVS[env]["root"]:
+                skipped.append(env)
+                continue
+            if not stored.is_dir():
+                raise AppError("folder_missing", path=str(stored))
+            dst = env_root(env) / item["rel"]
+            if dst.exists():
+                raise AppError("target_exists", path=str(dst))
+            moves.append((stored, dst))
+            instances[env] = item["rel"]
+        _move_all(moves)
+        for env, rel in instances.items():
+            stored = Path(arch["items"][env]["stored"])
+            _prune_empty_parents(stored, _archive_stop(stored, rel))
+        rep["instances"] = instances
+        if skipped:
+            arch["items"] = {e: arch["items"][e] for e in skipped}
+        else:
+            del rep["archived"]
+        journal(reg, "report_restored", rep["id"], name=rep["name"],
+                envs=sorted(instances))
+        save_registry(reg)
+        return {"restored": len(moves), "skipped": skipped}
+
+
+def act_remove_report(body: dict) -> dict:
+    """Delete a report from disk in every environment (or its archive).
+
+    Removes the project folders of all copies (or the archived copies),
+    the version archives of the report and the report itself from the
+    registry. Requires the confirmation word.
+    """
+    with LOCK:
+        _check_confirm(body)
+        reg = load_registry()
+        rep = find_report(reg, body["report"])
+        folders: list[tuple[Path, Path]] = []
+        arch = rep.get("archived")
+        if arch:
+            for env, item in arch.get("items", {}).items():
+                stored = Path(item["stored"])
+                if stored.is_dir():
+                    folders.append((stored,
+                                    _archive_stop(stored, item["rel"])))
+        else:
+            for env, rel in rep["instances"].items():
+                if env not in ENVS or not ENVS[env]["root"]:
+                    continue
+                path = env_root(env) / rel
+                if path.is_dir():
+                    _ensure_closed(path, bool(body.get("force")))
+                    folders.append((path, env_root(env)))
+        removed, kept = _remove_folders(folders)
+        for env in ENV_ORDER:
+            if not ENVS[env]["root"]:
+                continue
+            try:
+                old = archive_base(env) / rep["id"]
+                if old.is_dir():
+                    shutil.rmtree(old, onerror=_force_remove)
+            except OSError as exc:
+                log.warning("version archive of %s/%s: %s",
+                            rep["id"], env, exc)
+        reg["reports"].remove(rep)
+        reg["versions"].pop(rep["id"], None)
+        reg["prod_transfers"].pop(rep["id"], None)
+        journal(reg, "report_removed", rep["id"], name=rep["name"],
+                removed=removed, kept=kept, from_archive=bool(arch))
+        save_registry(reg)
+        return {"removed": removed, "kept": kept}
+
+
 def act_ignore(body: dict) -> dict:
     """Hide a found project folder from the list."""
     with LOCK:
@@ -1516,6 +1814,15 @@ def act_open_path(body: dict) -> dict:
         path = ARCHIVE_ROOT
     elif key.startswith("archive:"):
         path = archive_base(key.split(":", 1)[1])
+    elif key == "reports_archive":
+        path = REPORTS_ARCHIVE_ROOT
+    elif key.startswith("stored:"):
+        path = Path(key.split(":", 1)[1])
+        stored = {it["stored"] for r in load_registry()["reports"]
+                  for it in (r.get("archived") or {}).get("items",
+                                                          {}).values()}
+        if str(path) not in stored or not path.is_dir():
+            raise AppError("folder_missing", path=str(path))
     else:
         path = env_root(key)
     try:
@@ -1548,6 +1855,7 @@ def act_get_config(body: dict) -> dict:
             "ips": ips,
             "app_dir": str(APP_DIR),
             "archive_default": str(APP_DIR / "archive"),
+            "reports_archive_default": str(APP_DIR / "archived_reports"),
             "version": __version__,
         },
     }
@@ -1615,7 +1923,8 @@ def act_test_path(body: dict) -> dict:
             else:
                 dirnames[:] = [d for d in dirnames
                                if not d.startswith(".")
-                               and d != ARCHIVE_DIR_NAME]
+                               and d not in (ARCHIVE_DIR_NAME,
+                                             REPORTS_ARCHIVE_DIR_NAME)]
         return {"ok": True, "path": root, "reports": count}
     except PermissionError as exc:
         return {"ok": False, "code": "path_no_write", "path": root,
@@ -1635,6 +1944,9 @@ ACTIONS = {
     "unlink": act_unlink,
     "rename_report": act_rename_report,
     "delete_report": act_delete_report,
+    "archive_report": act_archive_report,
+    "restore_report": act_restore_report,
+    "remove_report": act_remove_report,
     "ignore": act_ignore,
     "prod_confirm": act_prod_confirm,
     "open": act_open,

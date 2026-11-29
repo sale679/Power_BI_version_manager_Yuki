@@ -113,6 +113,37 @@ class ReportManagerTest(unittest.TestCase):
         archived = list((self.base / "archive" / "sales" / "TEST").iterdir())
         self.assertEqual(len(archived), 1)
 
+    def test_prod_backup_next_to_copy_keeps_five(self) -> None:
+        dev = None
+        for n in range(7):
+            ver = f"1.{n}"
+            if dev is not None:
+                (dev / "Sales.Report" / "definition" / "report.json"
+                 ).write_text('{"n": %d}' % n, "utf-8")
+            rm.act_fix_version({"report": "sales", "env": "DEV",
+                                "version": ver})
+            dev = rm.env_root("DEV") / self.instances()["DEV"]["rel"]
+            res = rm.act_copy({"report": "sales", "from": "DEV",
+                               "targets": ["PROD"]})
+            self.assertTrue(res["results"][0]["ok"])
+            if n:
+                self.assertIsNone(res["results"][0]["archived"])
+                self.assertRegex(res["results"][0]["backup"],
+                                 r"v1\.%d backup \d{4}-\d{2}-\d{2}" % (n - 1)
+                                 + r"( \(\d+\))?$")
+        state = rm.build_state()
+        self.assertEqual(state["reports"][0]["instances"]["PROD"]["version"],
+                         "1.6")
+        self.assertEqual(state["unassigned"], [])
+        folder = self.roots["prod"] / "Sales"
+        backups = sorted(p.name for p in folder.iterdir()
+                         if rm.BACKUP_RE.match(p.name))
+        self.assertEqual(len(backups), 5)
+        # 6 replacements, 5 kept: FIFO dropped the oldest (v1.0)
+        self.assertEqual([b.split(" backup")[0] for b in backups],
+                         [f"pbip Sales v1.{n}" for n in range(1, 6)])
+        self.assertFalse((self.base / "archive" / "sales" / "PROD").exists())
+
     def test_duplicate_version_number_rejected(self) -> None:
         rm.act_fix_version({"report": "sales", "env": "DEV",
                             "version": "1.0"})
@@ -292,6 +323,63 @@ class ReportManagerTest(unittest.TestCase):
         state = rm.build_state()
         self.assertFalse(state["envs"][0]["configured"])
         self.assertEqual(state["reports"][0]["instances"], {})
+
+    def _two_copies(self) -> None:
+        """Sales in DEV and TEST, with a leftover file next to TEST."""
+        rm.act_fix_version({"report": "sales", "env": "DEV",
+                            "version": "1.0"})
+        rm.act_copy({"report": "sales", "from": "DEV",
+                     "targets": ["TEST"]})
+        (self.roots["test"] / "Sales" / "notes.txt").write_text("x", "utf-8")
+
+    def test_archive_and_restore(self) -> None:
+        rm.REPORTS_ARCHIVE_ROOT = self.base / "reports_archive"
+        self._two_copies()
+        before = dict(rm.load_registry()["reports"][0]["instances"])
+        res = rm.act_archive_report({"report": "sales", "comment": "old"})
+        self.assertEqual(res["moved"], 2)
+        state = rm.build_state()
+        self.assertEqual(state["reports"], [])
+        self.assertEqual(state["unassigned"], [])
+        self.assertEqual(len(state["archived"]), 1)
+        self.assertFalse((self.roots["dev"] / "Sales").exists())
+        self.assertTrue((self.roots["test"] / "Sales" / "notes.txt").exists())
+        self.assertTrue(all(i["exists"] for i in state["archived"][0]
+                            ["items"]))
+
+        rm.act_restore_report({"report": "sales"})
+        reg = rm.load_registry()
+        self.assertEqual(reg["reports"][0]["instances"], before)
+        self.assertNotIn("archived", reg["reports"][0])
+        self.assertEqual(self.instances()["DEV"]["status"], "ok")
+        self.assertEqual(list((self.base / "reports_archive").iterdir()), [])
+
+    def test_remove_needs_word_and_deletes_everywhere(self) -> None:
+        self._two_copies()
+        with self.assertRaises(rm.AppError) as ctx:
+            rm.act_remove_report({"report": "sales", "confirm": "да"})
+        self.assertEqual(ctx.exception.code, "confirm_word")
+        self.assertTrue((self.roots["dev"] / "Sales").exists())
+
+        res = rm.act_remove_report({"report": "sales",
+                                    "confirm": "удалить"})
+        self.assertEqual(len(res["removed"]), 2)
+        self.assertFalse((self.roots["dev"] / "Sales").exists())
+        # Folder with other files is kept, only the project is gone.
+        self.assertEqual([p.name for p in
+                          (self.roots["test"] / "Sales").iterdir()],
+                         ["notes.txt"])
+        reg = rm.load_registry()
+        self.assertEqual(reg["reports"], [])
+        self.assertNotIn("sales", reg["versions"])
+
+    def test_remove_from_archive(self) -> None:
+        rm.REPORTS_ARCHIVE_ROOT = self.base / "reports_archive"
+        self._two_copies()
+        rm.act_archive_report({"report": "sales"})
+        rm.act_remove_report({"report": "sales", "confirm": "Удалить"})
+        self.assertEqual(list((self.base / "reports_archive").iterdir()), [])
+        self.assertEqual(rm.build_state()["archived"], [])
 
 
 if __name__ == "__main__":

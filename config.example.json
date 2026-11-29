@@ -4,6 +4,9 @@
   "archive_root": "",
   "archive_dir_name": "_archive",
   "archive_keep": 10,
+  "backup_keep": 5,
+  "reports_archive_root": "",
+  "reports_archive_dir_name": "_archived_reports",
   "repo_url": "",
   "dwh": [],
   "envs": [
@@ -29,7 +32,8 @@
       "kind": "local",
       "root": "",
       "server": "",
-      "prod": true
+      "prod": true,
+      "backup": true
     }
   ]
 }
