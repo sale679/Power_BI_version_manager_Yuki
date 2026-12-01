@@ -275,6 +275,28 @@ table.codes { border-collapse: collapse; font-size: 12.5px; margin-top: 6px; }
 table.codes td { padding: 3px 10px 3px 0; vertical-align: top; }
 table.codes td:first-child { font-family: Consolas, monospace; white-space: nowrap; }
 
+/* nightly tables */
+.nt-dbs { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 8px; margin: 10px 0 12px; }
+.nt-db { border: 1px solid var(--line); border-radius: 12px; padding: 9px 12px; font-size: 13px; }
+.nt-db b { font-size: 14px; }
+table.nt { width: 100%; border-collapse: collapse; font-size: 13px; }
+table.nt th { text-align: left; font-size: 11.5px; font-weight: 650; color: var(--muted); padding: 6px 8px; border-bottom: 1px solid var(--line); text-transform: uppercase; letter-spacing: .04em; }
+table.nt td { padding: 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+table.nt tr.cur td { background: color-mix(in srgb, #2563eb 7%, transparent); }
+table.nt td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+table.nt input { accent-color: var(--go); width: 15px; height: 15px; }
+.st { display: inline-flex; align-items: center; gap: 6px; font-weight: 650; font-size: 12.5px; white-space: nowrap; }
+.st::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.st.s-ok { color: var(--ok); } .st.s-warn { color: var(--old); } .st.s-bad { color: var(--bad); }
+.st.s-run { color: #2563eb; } .st.s-wait { color: var(--faint); }
+.st.s-run::before { animation: pulse 1.2s ease-in-out infinite; }
+.nt-line { color: var(--muted); font-size: 12px; margin-top: 3px; word-break: break-word; font-family: Consolas, monospace; }
+.nt-log { max-height: 260px; overflow: auto; margin-top: 8px; }
+.nt-bar { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; margin: 8px 0 4px; }
+.nt-bar i { display: block; height: 100%; background: var(--go); transition: width .4s; }
+.nt-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 14px; }
+details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; margin-top: 10px; }
+
 /* drawer */
 .drawer {
   position: fixed; top: 0; right: 0; bottom: 0; width: 420px; max-width: 100%; background: var(--panel);
@@ -324,8 +346,8 @@ table.codes td:first-child { font-family: Consolas, monospace; white-space: nowr
     <button class="btn" id="btnArchive" title="Открыть архив прежних копий">
       <svg class="i" viewBox="0 0 24 24"><path d="M3 7h18v13H3zM3 7l2-4h14l2 4M10 12h4"/></svg>Архив
     </button>
-    <a class="btn" id="btnRepo" target="_blank" rel="noopener" style="display:none" title="Репозиторий приложения в Gitea">
-      <svg class="i" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="8" r="2.5"/><path d="M6 8.5v7M18 10.5c0 4-6 3-11 6"/></svg>Gitea
+    <a class="btn" id="btnRepo" target="_blank" rel="noopener" style="display:none" title="Репозиторий приложения">
+      <svg class="i" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="8" r="2.5"/><path d="M6 8.5v7M18 10.5c0 4-6 3-11 6"/></svg><span id="btnRepoLabel">Репозиторий</span>
     </a>
     <button class="btn" id="btnSettings">
       <svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>Настройки
@@ -445,6 +467,11 @@ const ERR = {
   code_detached: "Репозиторий не на ветке (detached HEAD) — переключитесь на ветку вручную.",
   code_unknown_files: p => `Эти файлы уже не изменены — обновите окно: ${(p.files || []).join(", ")}`,
   code_target_dirty: p => `На сервере есть незакоммиченные правки (${p.count}) — pull отменён, чтобы их не потерять:\n${(p.files || []).join("\n")}`,
+  nightly_not_configured: "Не указан скрипт перезапуска (config.json → nightly.script).",
+  nightly_running: "Прогон уже идёт — дождитесь окончания.",
+  nightly_no_steps: "Не выбраны шаги.",
+  nightly_start_failed: p => `Не удалось запустить скрипт: ${p.detail}`,
+  prod_no_desktop: p => `${p.env} — рабочий прод: открывать его в Desktop отсюда (по сети) не стоит. Правьте копию в разработке и переносите кнопкой «Копировать».`,
   internal: p => `Внутренняя ошибка: ${p.detail}`,
   not_found: "Неизвестная команда."
 };
@@ -513,7 +540,7 @@ async function api(name, body) {
 async function load(spin) {
   if (spin) $("#refIcon").classList.add("spin");
   try {
-    const r = await fetch("/api/state");
+    const r = await fetch(spin ? "/api/state?fresh=1" : "/api/state");
     const data = await r.json();
     if (!r.ok) throw data;
     S = data; render();
@@ -544,8 +571,9 @@ function render() {
   $("#hint").style.display = all.length && all.every(x => !x.versions.length) ? "block" : "none";
   $("#footer").textContent = `Версии отчётов ${S.version}`;
   renderDwh();
+  watchRunEnd();
   const repo = $("#btnRepo");
-  if (S.repo_url) { repo.href = S.repo_url; repo.style.display = ""; } else { repo.style.display = "none"; }
+  if (S.repo_url) { repo.href = S.repo_url; repo.style.display = ""; $("#btnRepoLabel").textContent = /github\.com/i.test(S.repo_url) ? "GitHub" : /gitea|:3000/i.test(S.repo_url) ? "Gitea" : "Репозиторий"; } else { repo.style.display = "none"; }
 
   const g = $("#grid");
   g.style.setProperty("--envs", S.envs.length);
@@ -624,7 +652,7 @@ function cell(r, e) {
     <div class="pills">${pills}</div>
     <div class="tools">${fixBtn}${copyBtn}
       <button class="ibtn" data-act="openfolder" data-r="${esc(r.id)}" data-e="${e.code}" title="Открыть папку">${ICON.folder}</button>
-      <button class="ibtn" data-act="openreport" data-r="${esc(r.id)}" data-e="${e.code}" title="Открыть в Power BI Desktop">${ICON.open}</button>
+      ${e.prod ? "" : `<button class="ibtn" data-act="openreport" data-r="${esc(r.id)}" data-e="${e.code}" title="Открыть в Power BI Desktop">${ICON.open}</button>`}
     </div>${prod}</div>`;
 }
 
@@ -672,7 +700,7 @@ function plural(n, one, few, many) {
 }
 function renderDwh() {
   const list = S.dwh || [];
-  $("#dwh").innerHTML = compareChip() + list.map(d => {
+  $("#dwh").innerHTML = nightlyChips() + compareChip() + list.map(d => {
     let cls, title, txt;
     if (d.pending) {
       cls = "s-wait"; title = "Проверяю…"; txt = "проверяю…";
@@ -699,6 +727,259 @@ function renderDwh() {
     return `<button class="dwh ${cls}" data-act="dwhrefresh" title="${esc(title)}"><span class="lamp"></span>
       <span class="txt"><span class="nm">${esc(d.title)}</span>${txt}${extra ? `<span class="ago">${esc(extra)}</span>` : ""}</span></button>`;
   }).join("");
+}
+
+/* ---------- nightly tables: freshness lamps and manual rerun ---------- */
+const RUN_ST = {
+  pending: ["s-wait", "в очереди"], waiting: ["s-run", "ждёт окно / базу"], running: ["s-run", "выполняется"],
+  ok: ["s-ok", "готово"], error: ["s-bad", "ошибка"], skipped: ["s-warn", "пропущен"]
+};
+const CHECK_ST = { ok: ["s-ok", "OK"], rerun: ["s-warn", "нужен перезапуск"], wait: ["s-bad", "ждём свежую базу"] };
+const RUN_RESULT = {
+  ok: ["s-ok", "все шаги OK"], errors: ["s-bad", "есть ошибки"], nothing: ["s-ok", "перезапускать было нечего"],
+  crashed: ["s-bad", "скрипт упал"], died: ["s-bad", "процесс прерван"], not_started: ["s-bad", "не запустился"]
+};
+let NSEL = null, NLOGFULL = false, NTIMER = null, NLAST_RUN = null;
+
+const fmtDur = sec => {
+  sec = Math.max(0, Math.round(sec || 0));
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+  return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(s).padStart(2, "0");
+};
+function shortDT(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  const t = d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+  return new Date().toDateString() === d.toDateString() ? `сегодня ${t}` : d.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" }) + " " + t;
+}
+/* The app runs on the SQL server itself, so the local clock is server time. */
+function restoreWindow(n) {
+  const hours = n.restore_hours || [1, 7, 13, 19], w = (n.window_minutes || 30) * 60000, now = Date.now();
+  const d0 = new Date(); d0.setHours(0, 0, 0, 0);
+  let next = null;
+  for (let day = -1; day <= 1; day++) for (const h of hours) {
+    const slot = d0.getTime() + day * 86400000 + h * 3600000;
+    if (slot - w <= now && now < slot + w) return { inWindow: true, end: new Date(slot + w) };
+    if (slot - w > now && (next === null || slot - w < next)) next = slot - w;
+  }
+  return { inWindow: false, next: new Date(next), mins: Math.round((next - now) / 60000) };
+}
+const chipHtml = (cls, name, txt, title) =>
+  `<button class="dwh ${cls}" data-act="nightly" title="${esc(title)}"><span class="lamp"></span>
+    <span class="txt"><span class="nm">${esc(name)}</span><span class="ago">${esc(txt)}</span></span></button>`;
+const hhmm = d => d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+
+function dbView(n, d) {
+  const alerts = ((n.alerts || {}).active || []).filter(a => a.key.startsWith(d.db.startsWith("Yuki") ? "yuki" : "zup"));
+  const win = d.db === "Yuki-BI" && restoreWindow(n).inWindow;
+  const online = d.state === "ONLINE" && d.access === "MULTI_USER";
+  let cls = d.fresh && !alerts.length ? "s-ok" : "s-bad";
+  let txt = d.fresh ? `бэкап ${shortDT(d.backup)}` : `устарела · бэкап ${shortDT(d.backup)}`;
+  if (!online) { cls = "s-run"; txt = `${d.state} / ${d.access}`; }
+  else if (win && d.fresh) { cls = "s-run"; txt = `окно restore · бэкап ${shortDT(d.backup)}`; }
+  const notes = [
+    `Восстановлена: ${fmtDate(d.restored)}`, `Бэкап в ней от: ${fmtDate(d.backup)}`,
+    d.fresh ? "Бэкап свежий" : `УСТАРЕЛА: ожидался бэкап не раньше ${fmtDate(d.expected)}`,
+    `Состояние: ${d.state} / ${d.access}`, ...alerts.map(a => `⚠ ${a.title} (с ${shortDT(a.first)})`)
+  ];
+  return { cls, txt, notes, alerts };
+}
+
+function nightlyChips() {
+  const n = S.nightly;
+  if (!n || !n.enabled) return "";
+  const c = n.check, run = n.run;
+  let h = "";
+  const w = restoreWindow(n);
+  if (w.inWindow) h += chipHtml("s-run", "Окно restore", `до ${hhmm(w.end)}`, "Сейчас окно восстановления Yuki-BI: тяжёлые запросы и обновления отчётов могут упасть. Ручной прогон подождёт окончания окна сам.");
+  else if (w.mins <= 60) h += chipHtml("s-warn", "Окно restore", `через ${w.mins} мин`, `С ${hhmm(w.next)} — окно восстановления Yuki-BI (1 час). Долгие обновления лучше не начинать.`);
+  if (!c) return h + chipHtml("s-wait", "Базы", "проверяю…", "Первая проверка ещё идёт");
+  if (!c.ok) return h + chipHtml("s-bad", "Ночные таблицы", "ошибка проверки", c.error || "");
+  for (const d of c.dbs || []) {
+    const v = dbView(n, d);
+    h += chipHtml(v.cls, d.db, v.txt, [...v.notes, `проверено ${fmtDate(c.checked)} · нажмите для подробностей`].join("\n"));
+  }
+  const steps = c.steps || [];
+  let cls, txt;
+  const notes = [];
+  if (run && run.alive) {
+    const all = run.steps || [];
+    const cur = all.findIndex(s => s.state === "running" || s.state === "waiting");
+    const done = all.filter(s => ["ok", "error", "skipped"].includes(s.state)).length;
+    cls = "s-run";
+    txt = run.starting ? "запускается…" : cur >= 0 ? `идёт ${cur + 1}/${all.length} · ${all[cur].title}` : `идёт ${done}/${all.length}`;
+    notes.push(`Ручной прогон начат ${fmtDate(run.started)}`);
+  } else {
+    const rerun = steps.filter(s => s.status === "rerun").length, wait = steps.filter(s => s.status === "wait").length;
+    const other = ((n.alerts || {}).active || []).filter(a => !/^(yuki|zup)/.test(a.key));
+    if (wait) { cls = "s-bad"; txt = `ждём базу: ${wait}`; }
+    else if (rerun) { cls = "s-warn"; txt = `к перезапуску: ${rerun}`; }
+    else if (other.length) { cls = "s-bad"; txt = `проблем: ${other.length}`; }
+    else { cls = "s-ok"; txt = "все OK"; }
+    other.forEach(a => notes.push(`⚠ ${a.title}`));
+    if (run && run.finished && RUN_RESULT[run.result]) notes.push(`Последний ручной прогон: ${fmtDate(run.finished)} — ${RUN_RESULT[run.result][1]}`);
+  }
+  steps.filter(s => s.status !== "ok").forEach(s => notes.push(`${s.title}: ${s.reasons.join("; ")}`));
+  notes.push("Нажмите — таблица шагов и запуск обновления");
+  return h + chipHtml(cls, "Ночные таблицы", txt, notes.join("\n"));
+}
+
+async function nightlyModal() {
+  NSEL = null; NLOGFULL = false;
+  openModal(`<h3>Ночные таблицы</h3><div id="ntBody"><p class="lead">Загружаю…</p></div>`, true);
+  await nightlyRefresh(false);
+}
+
+async function nightlyRefresh(checkNow) {
+  clearTimeout(NTIMER);
+  let n;
+  try {
+    if (checkNow) await api("nightly_check", {});
+    n = await api("nightly_status", { tail: NLOGFULL ? 400 : 80 });
+  } catch (e) { if (!e.silent) toast(errText(e), true); return; }
+  if (!$("#ntBody") || !$("#veil").classList.contains("show")) return;
+  S.nightly = n; renderDwh(); watchRunEnd();
+  drawNightly(n);
+  const busy = n.run && n.run.alive;
+  NTIMER = setTimeout(() => { if ($("#ntBody") && $("#veil").classList.contains("show")) nightlyRefresh(false); }, busy ? 2000 : 30000);
+}
+
+function runSection(run) {
+  if (!run) return "";
+  const steps = run.steps || [];
+  const done = steps.filter(s => ["ok", "error", "skipped"].includes(s.state)).length;
+  const now = Date.now();
+  const total = run.alive ? (now - new Date(run.started).getTime()) / 1000 : run.total;
+  let head;
+  if (run.alive) head = `<span class="st s-run">${run.starting ? "Запускается…" : `Идёт прогон: ${done} из ${steps.length}`}</span>
+      <span class="muted"> · начат ${shortDT(run.started)} · идёт ${fmtDur(total)}</span>`;
+  else {
+    const [cls, txt] = RUN_RESULT[run.result] || ["s-wait", run.result || ""];
+    head = `<span class="st ${cls}">Последний ручной прогон: ${esc(txt)}</span>
+      <span class="muted"> · ${shortDT(run.started)} → ${shortDT(run.finished)}${run.total ? ` · ${fmtDur(run.total)}` : ""}</span>`;
+  }
+  const rows = steps.map((s, i) => {
+    const [cls, txt] = RUN_ST[s.state] || ["s-wait", s.state];
+    const t = s.state === "running" && s.start ? fmtDur((now - new Date(s.start).getTime()) / 1000)
+      : s.elapsed != null ? fmtDur(s.elapsed) : "";
+    const line = s.state === "running" ? s.last_line : (s.state === "error" || s.state === "skipped" ? s.detail : "");
+    const wait = s.state === "waiting" && run.waiting ? `<div class="nt-line">${esc(run.waiting)}</div>` : "";
+    return `<tr class="${s.state === "running" || s.state === "waiting" ? "cur" : ""}">
+      <td class="num muted">${i + 1}</td><td><b>${esc(s.title)}</b>${line ? `<div class="nt-line">${esc(line)}</div>` : ""}${wait}</td>
+      <td><span class="st ${cls}">${txt}</span></td>
+      <td class="num">${s.start ? hhmm(new Date(s.start)) : ""}${s.end ? "–" + hhmm(new Date(s.end)) : ""}</td>
+      <td class="num">${t}</td></tr>`;
+  }).join("");
+  const tail = (run.log_tail || []).join("\n");
+  return `<h4>${head}</h4>
+    ${steps.length ? `<div class="nt-bar"><i style="width:${Math.round(done / steps.length * 100)}%"></i></div>
+    <table class="nt"><tr><th>#</th><th>Таблица</th><th>Статус</th><th>Время</th><th>Длит.</th></tr>${rows}</table>` : ""}
+    ${run.error ? `<div class="result err">${esc(run.error)}</div>` : ""}
+    ${tail ? `<details id="ntLogBox" ${run.alive || run.result === "not_started" ? "open" : ""}><summary>Лог прогона${run.log ? ` — ${esc(run.log)}` : ""}</summary>
+      <div class="cblock nt-log" id="ntLog">${esc(tail)}</div>
+      <button class="link muted" id="ntLogMore">${NLOGFULL ? "только конец" : "показать больше"}</button></details>` : ""}`;
+}
+
+function drawNightly(n) {
+  const c = n.check || {}, run = n.run, busy = run && run.alive;
+  const steps = c.steps || [];
+  if (NSEL === null) NSEL = new Set(steps.filter(s => s.status === "rerun").map(s => s.key));
+  const w = restoreWindow(n);
+  const logEl = $("#ntLog");
+  const stick = !logEl || logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 8;
+  const openLog = $("#ntLogBox") ? $("#ntLogBox").open : null;
+  const lfull = $("#ntFull") ? $("#ntFull").checked : false;
+
+  const dbs = (c.dbs || []).map(d => {
+    const v = dbView(n, d);
+    return `<div class="nt-db"><span class="st ${v.cls}">${esc(d.db)}</span> <span class="muted">${esc(v.txt)}</span>
+      <div class="muted" style="margin-top:4px">восстановлена ${shortDT(d.restored)} · ${esc(d.state)} / ${esc(d.access)}${d.fresh ? "" : `<br>ожидался бэкап не раньше ${fmtDate(d.expected)}`}</div>
+      ${v.alerts.map(a => `<div style="color:var(--bad);font-size:12.5px;margin-top:3px">⚠ ${esc(a.title)}</div>`).join("")}</div>`;
+  }).join("");
+  const other = ((n.alerts || {}).active || []).filter(a => !/^(yuki|zup)/.test(a.key));
+  const winLine = w.inWindow ? `<div class="alert">Сейчас окно restore Yuki-BI до <b>${hhmm(w.end)}</b>. Запуск можно нажать — шаги начнутся после окна.</div>`
+    : w.mins <= 90 ? `<div class="alert">Окно restore Yuki-BI начнётся в <b>${hhmm(w.next)}</b> (через ${w.mins} мин). Если шаг попадёт на окно, скрипт подождёт.</div>` : "";
+
+  const rows = steps.map(s => {
+    const [cls, txt] = CHECK_ST[s.status] || ["s-wait", s.status];
+    return `<tr><td><input type="checkbox" data-nsel="${esc(s.key)}" ${NSEL.has(s.key) ? "checked" : ""} ${busy ? "disabled" : ""}></td>
+      <td><b>${esc(s.title)}</b><div class="muted">${esc(s.key)}${s.needs ? ` · после ${esc(s.needs)}` : ""}</div></td>
+      <td><span class="st ${cls}">${txt}</span>${s.reasons.length ? `<div class="muted" style="margin-top:3px">${esc(s.reasons.join("; "))}</div>` : ""}</td>
+      <td class="num">${shortDT(s.started)}${s.ok === false ? ` <span style="color:var(--bad)">✕</span>` : ""}</td>
+      <td class="muted">${esc((s.data || []).join(", "))}</td></tr>`;
+  }).join("");
+  const needed = steps.filter(s => s.status === "rerun").length;
+
+  $("#ntBody").innerHTML = `
+    <p class="lead">Свежесть баз и состояние ночных таблиц. Проверено ${c.checked ? shortDT(c.checked) : "—"}${(n.alerts || {}).written ? ` · мониторинг ALERTS ${shortDT(n.alerts.written)}` : ""}.</p>
+    ${c.ok === false ? `<div class="result err">Проверка не удалась: ${esc(c.error)}</div>` : ""}
+    <div class="nt-dbs">${dbs}</div>
+    ${other.length ? `<div class="alert"><b>Мониторинг ALERTS:</b><br>${other.map(a => `⚠ ${esc(a.title)} (с ${shortDT(a.first)})`).join("<br>")}</div>` : ""}
+    ${winLine}
+    ${runSection(run)}
+    <h4>Шаги${busy ? ' <span class="muted">(пока идёт прогон, запуск недоступен)</span>' : ""}</h4>
+    <table class="nt"><tr><th></th><th>Таблица</th><th>Разбор</th><th>Последний запуск</th><th>Строилась по данным</th></tr>${rows}</table>
+    <div class="nt-actions">
+      <label class="check"><input type="checkbox" id="ntFull" ${lfull ? "checked" : ""} ${busy ? "disabled" : ""}> логистика полным пересчётом (~35 мин)</label>
+      <div class="grow"></div>
+      <button class="btn sm" id="ntSel" ${busy ? "disabled" : ""}>Запустить отмеченные (${NSEL.size})</button>
+      <button class="btn sm primary" id="ntNeeded" ${busy || !needed ? "disabled" : ""}>Перезапустить нужное (${needed})</button>
+      <button class="btn sm danger" id="ntAll" ${busy ? "disabled" : ""}>Обновить все таблицы</button>
+    </div>
+    <div class="foot"><span class="muted grow">Прогон идёт отдельным процессом — окно можно закрыть. Итог придёт в Telegram.</span>
+      <button class="btn" id="ntCheck">Проверить сейчас</button><button class="btn" id="ntClose">Закрыть</button></div>`;
+
+  const lg = $("#ntLog");
+  if (lg && stick) lg.scrollTop = lg.scrollHeight;
+  if ($("#ntLogBox") && openLog !== null) $("#ntLogBox").open = openLog;
+  document.querySelectorAll("[data-nsel]").forEach(el => el.onchange = () => {
+    if (el.checked) NSEL.add(el.dataset.nsel); else NSEL.delete(el.dataset.nsel);
+    $("#ntSel").textContent = `Запустить отмеченные (${NSEL.size})`;
+  });
+  $("#ntClose").onclick = () => { clearTimeout(NTIMER); closeModal(); load(); };
+  $("#ntCheck").onclick = async () => { $("#ntCheck").disabled = true; $("#ntCheck").textContent = "Проверяю…"; await nightlyRefresh(true); };
+  $("#ntSel").onclick = () => nightlyStart("only");
+  $("#ntNeeded").onclick = () => nightlyStart("needed");
+  $("#ntAll").onclick = () => nightlyStart("all");
+  if ($("#ntLogMore")) $("#ntLogMore").onclick = () => { NLOGFULL = !NLOGFULL; nightlyRefresh(false); };
+}
+
+async function nightlyStart(mode) {
+  const n = S.nightly, steps = (n.check || {}).steps || [];
+  const full = $("#ntFull").checked;
+  let list;
+  if (mode === "only") list = steps.filter(s => NSEL.has(s.key));
+  else if (mode === "needed") {
+    const need = new Set(steps.filter(s => s.status === "rerun").map(s => s.key));
+    steps.forEach(s => { if (s.needs && need.has(s.needs) && s.status !== "wait") need.add(s.key); });
+    list = steps.filter(s => need.has(s.key));
+  } else list = steps;
+  if (!list.length) return toast("Не выбрано ни одного шага", true);
+  const w = restoreWindow(n);
+  const waitNote = list.some(s => s.status === "wait") ? `<br><br><b>Внимание:</b> часть шагов ждёт свежую базу — пересчёт сейчас даст те же старые данные.` : "";
+  const html = `${mode === "all" ? "<b>Все таблицы подряд</b>, независимо от разбора.<br><br>" : ""}Будут запущены по порядку:<br>${list.map((s, i) => `${i + 1}. ${esc(s.title)}`).join("<br>")}` +
+    (full && list.some(s => s.key === "logistics") ? "<br><br>Логистика — полным пересчётом (~35 мин)." : "") +
+    (w.inWindow ? `<br><br>Сейчас окно restore — шаги начнутся после ${hhmm(w.end)}.` : "") + waitNote;
+  const ok = await confirmBox(mode === "all" ? "Обновить все таблицы" : "Запустить перезапуск", html, "Запустить");
+  if (!ok) return nightlyModal();
+  const body = { mode, logistics_full: full };
+  if (mode === "only") body.steps = list.map(s => s.key);
+  try { await api("nightly_run", body); toast("Прогон запущен"); }
+  catch (e) { if (!e.silent) toast(errText(e), true); }
+  NSEL = new Set(list.map(s => s.key));
+  openModal(`<h3>Ночные таблицы</h3><div id="ntBody"><p class="lead">Запускаю…</p></div>`, true);
+  setTimeout(() => nightlyRefresh(false), 1200);
+}
+
+/* toast when a run finishes while the window is closed */
+function watchRunEnd() {
+  const run = S.nightly && S.nightly.run;
+  const key = run ? `${run.pid}|${run.alive}` : null;
+  if (NLAST_RUN && run && NLAST_RUN.startsWith(run.pid + "|true") && !run.alive) {
+    const [, txt] = RUN_RESULT[run.result] || ["", run.result];
+    toast(`Ручной прогон ночных таблиц завершён: ${txt}`, run.result !== "ok" && run.result !== "nothing");
+  }
+  NLAST_RUN = key;
 }
 
 /* ---------- DWH comparison ---------- */
@@ -1244,7 +1525,7 @@ function drawSettings() {
         <div class="c4"><span class="flabel">Сервер внутри отчёта</span><input type="text" data-ei="${k}" data-ef="server" value="${esc(e.server || "")}" placeholder="пусто — не менять"></div>
         <div class="c8" style="display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap">
           <label class="check"><input type="checkbox" data-ei="${k}" data-ef="prod" ${e.prod ? "checked" : ""}> Рабочий прод — спрашивать подтверждение</label>
-          <label class="check" title="Перед заменой текущая копия переименовывается в «… backup ГГГГ-ММ-ДД» в той же папке"><input type="checkbox" data-ei="${k}" data-ef="backup" ${e.backup ? "checked" : ""}> Бэкап рядом перед заменой</label>
+          <label class="check" title="Перед заменой текущая копия переименовывается в «backup_ГГГГ-ММ-ДД_…» в той же папке"><input type="checkbox" data-ei="${k}" data-ef="backup" ${e.backup ? "checked" : ""}> Бэкап рядом перед заменой</label>
           <div class="grow"></div>
           <button class="btn sm" data-sact="test" data-ei="${k}">${ICON.check}Проверить</button>
           ${kind === "network" ? `<button class="btn sm" data-sact="howto" data-ei="${k}">${OPEN_HOWTO.has(k) ? "Скрыть инструкцию" : "Как подключить"}</button>` : ""}
@@ -1268,10 +1549,10 @@ function drawSettings() {
         <div class="muted" style="margin-top:4px">пусто — рядом с приложением. Для сетевой среды архив лежит на том же сервере.</div></div>
       <div class="c2"><span class="flabel">Хранить копий</span><input type="text" id="sKeep" value="${esc(CFG.archive_keep ?? 10)}"></div>
       <div class="c12"><span class="flabel">Хранить бэкапов рядом с копией (для сред с галочкой «Бэкап рядом»)</span><input type="text" id="sBackupKeep" value="${esc(CFG.backup_keep ?? 5)}" style="max-width:120px">
-        <div class="muted" style="margin-top:4px">прежняя копия становится папкой «… backup ГГГГ-ММ-ДД» рядом с отчётом; самые старые удаляются, когда бэкапов больше этого числа</div></div>
+        <div class="muted" style="margin-top:4px">прежняя копия становится папкой «backup_ГГГГ-ММ-ДД_…» рядом с отчётом; самые старые удаляются, когда бэкапов больше этого числа</div></div>
       <div class="c12"><span class="flabel">Папка архива отчётов (убранных из работы)</span><input type="text" id="sRepArch" value="${esc(CFG.reports_archive_root || "")}" placeholder="${esc(INFO.reports_archive_default || "")}">
         <div class="muted" style="margin-top:4px">сюда переезжают отчёты по кнопке «В архив». Для сетевой среды — папка «${esc(CFG.reports_archive_dir_name || "_archived_reports")}» на том же сервере.</div></div>
-      <div class="c12"><span class="flabel">Ссылка на репозиторий приложения (кнопка Gitea вверху)</span><input type="text" id="sRepo" value="${esc(CFG.repo_url || "")}" placeholder="http://git.example.lan:3000/user/report-manager">
+      <div class="c12"><span class="flabel">Ссылка на репозиторий приложения (кнопка вверху)</span><input type="text" id="sRepo" value="${esc(CFG.repo_url || "")}" placeholder="https://github.com/user/repo">
         <div class="muted" style="margin-top:4px">пусто — кнопка скрыта</div></div>
     </div>
     <h4>Обновление DWH — необязательно</h4>
@@ -1460,6 +1741,7 @@ document.addEventListener("click", async ev => {
     if (act === "history") return historyModal(r);
     if (act === "settings") return settingsModal();
     if (act === "compare") return compareModal(false);
+    if (act === "nightly") return nightlyModal();
     if (act === "dwhrefresh") {
       b.classList.add("s-wait");
       const res = await api("refresh_dwh", {});
@@ -1551,6 +1833,7 @@ load().then(() => {
   if (m && S) (m[1] === "copy" ? copyModal : historyModal)(decodeURIComponent(m[2]));
   if (location.hash === "#compare") compareModal(true);
   if (location.hash === "#sync") syncModal();
+  if (location.hash === "#nightly") nightlyModal();
   if (location.hash.startsWith("#settings")) {
     settingsModal().then(() => {
       const n = location.hash.match(/howto=(\d+)/);

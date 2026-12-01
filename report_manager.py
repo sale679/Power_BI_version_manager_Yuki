@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 
-__version__ = "1.6.0"
+__version__ = "2.0.0"
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = APP_DIR / "config.json"
@@ -42,10 +42,21 @@ TMP_PREFIX = ".rm_tmp_"
 FOLDER_PREFIX = "pbip"
 VERSION_RE = re.compile(r"^\d+(\.\d+){0,2}$")
 FOLDER_VERSION_RE = re.compile(r"\sv(\d+(?:\.\d+){0,2})\s*$", re.I)
-# "<folder> backup 2026-11-29" or "<folder> backup 2026-11-29 (2)"
+# YK-10 convention: "backup_2026-11-29_<folder>" or "... (2)".
 BACKUP_RE = re.compile(
+    r"^backup_(?P<date>\d{4}-\d{2}-\d{2})_(?P<base>.+?)(?: \((?P<n>\d+)\))?$",
+    re.I)
+# Older app versions: "<folder> backup 2026-11-29" or "... (2)".
+LEGACY_BACKUP_RE = re.compile(
     r"^(?P<base>.+?) backup (?P<date>\d{4}-\d{2}-\d{2})(?: \((?P<n>\d+)\))?$",
     re.I)
+
+
+def backup_match(name: str) -> Optional[re.Match]:
+    """Backup folder name in either convention, else None."""
+    return BACKUP_RE.match(name) or LEGACY_BACKUP_RE.match(name)
+
+
 BAD_CHARS_RE = re.compile(r'[<>:"/\\|?*]')
 ENV_CODE_RE = re.compile(r"^[A-Z0-9_]{1,12}$")
 ENV_KINDS = ("local", "network", "manual")
@@ -212,6 +223,10 @@ def validate_config(cfg: dict) -> dict:
             "ignore": str((cfg.get("schema_compare") or {})
                           .get("ignore", "")).strip(),
         },
+        # Edited in config.json only; the settings screen keeps it as is.
+        "nightly": cfg.get("nightly", CONFIG.get("nightly") or {}),
+        "autolink_by": cfg.get("autolink_by", CONFIG.get("autolink_by"))
+        or "pbip",
     }
 
 
@@ -305,9 +320,10 @@ def new_report_id(reg: dict, name: str) -> str:
 _DIGEST_CACHE: dict = {}
 
 
-def _file_digest(path: Path, normalize: bool) -> bytes:
+def _file_digest(path: Path, normalize: bool,
+                 st: Optional[os.stat_result] = None) -> bytes:
     """SHA-256 of a file; server value masked in expressions.tmdl."""
-    st = path.stat()
+    st = st or path.stat()
     key = (str(path), st.st_size, st.st_mtime_ns, normalize,
            SERVER_RE.pattern)
     cached = _DIGEST_CACHE.get(key)
@@ -332,16 +348,55 @@ def project_hash(root: Path) -> tuple[str, float]:
     """
     sha = hashlib.sha256()
     latest = 0.0
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d.lower() != ".pbi")
-        for name in sorted(filenames):
-            path = Path(dirpath) / name
-            rel = path.relative_to(root).as_posix().lower()
+
+    # os.scandir: on Windows size and time come with the directory
+    # listing, so a network share costs one request per folder, not one
+    # per file. Order (files, then subfolders, sorted) matches os.walk.
+    def walk(folder: Path, rel_dir: str, top: bool) -> None:
+        nonlocal latest
+        with os.scandir(folder) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        files = [e for e in entries if e.is_file()]
+        dirs = [e for e in entries
+                if e.is_dir() and e.name.lower() != ".pbi"]
+        if top:
+            # Only the project itself: a report folder may also hold PBIX
+            # files, exports, notes - they are not part of the version.
+            files = [e for e in files if _is_project_name(e.name)]
+            dirs = [e for e in dirs if _is_project_name(e.name)]
+        for entry in files:
+            st = entry.stat()
+            rel = (rel_dir + entry.name).lower()
             sha.update(rel.encode("utf-8") + b"\0")
-            sha.update(_file_digest(path,
-                                    name.lower() == "expressions.tmdl"))
-            latest = max(latest, path.stat().st_mtime)
+            sha.update(_file_digest(Path(entry.path),
+                                    entry.name.lower() == "expressions.tmdl",
+                                    st))
+            latest = max(latest, st.st_mtime)
+        for entry in dirs:
+            walk(Path(entry.path), rel_dir + entry.name + "/", False)
+
+    walk(root, "", True)
     return sha.hexdigest(), latest
+
+
+NETWORK_HASH_TTL = 60
+_HASH_CACHE: dict = {}
+
+
+def cached_project_info(root: Path) -> tuple[str, float, Optional[str]]:
+    """Hash, latest mtime and server value for the screen.
+
+    Network folders are re-read at most once a minute; any action and
+    the refresh button clear the cache.
+    """
+    if not str(root).startswith("\\\\"):
+        return (*project_hash(root), read_server(root))
+    hit = _HASH_CACHE.get(str(root).lower())
+    if hit and time.time() - hit[0] < NETWORK_HASH_TTL:
+        return hit[1]
+    result = (*project_hash(root), read_server(root))
+    _HASH_CACHE[str(root).lower()] = (time.time(), result)
+    return result
 
 
 def _expression_files(root: Path) -> list[Path]:
@@ -418,17 +473,77 @@ def _refresh_open_state() -> None:
     _OPEN_STATE["checked"] = time.time()
 
 
+HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$")
+REMOTE_OPEN_SECONDS = 30
+_REMOTE_OPEN: dict = {}
+_PS_REMOTE_OPEN = (
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+    "$r=@(Get-CimInstance Win32_Process -ComputerName '{host}'"
+    " -Filter \"Name='PBIDesktop.exe'\" -OperationTimeoutSec 15"
+    " -ErrorAction Stop | ForEach-Object {{[string]$_.CommandLine}});"
+    "ConvertTo-Json -InputObject $r -Compress"
+)
+
+
+def _refresh_remote_open() -> None:
+    """Command lines of Power BI Desktop on the servers of network envs.
+
+    Reports of a network environment are edited on that server, so the
+    local check alone would never see them open. Needs WMI/CIM access to
+    the server; on a failure the previous result is kept and logged.
+    """
+    if os.name != "nt":
+        return
+    hosts = {e["host"].lower() for e in ENVS.values()
+             if e["kind"] == "network" and e["server_path"]
+             and HOST_RE.match(e["host"])}
+    for host in hosts:
+        try:
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                 _PS_REMOTE_OPEN.format(host=host)],
+                capture_output=True, timeout=40, creationflags=_NO_WINDOW)
+            if res.returncode:
+                raise OSError(res.stderr.decode("utf-8", "replace")[-300:])
+            cmds = json.loads(res.stdout.decode("utf-8-sig") or "[]") or []
+            _REMOTE_OPEN[host] = [str(c).lower() for c in cmds if c]
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            log.warning("remote open check %s failed: %s", host, exc)
+
+
 def _open_watcher() -> None:
     """Background loop for the Desktop check."""
+    last_remote = 0.0
     while True:
         _refresh_open_state()
+        if time.time() - last_remote >= REMOTE_OPEN_SECONDS:
+            last_remote = time.time()
+            _refresh_remote_open()
         time.sleep(OPEN_CHECK_SECONDS)
+
+
+def _remote_open(root: Path) -> bool:
+    """Is the folder open in Desktop on the server it lives on."""
+    path = str(root).lower().rstrip("\\")
+    for env in ENVS.values():
+        if env["kind"] != "network" or not env["server_path"]:
+            continue
+        base = env["root"].lower().rstrip("\\")
+        if path != base and not path.startswith(base + "\\"):
+            continue
+        local = env["server_path"].lower().rstrip("\\") + path[len(base):]
+        cmds = _REMOTE_OPEN.get(env["host"].lower(), [])
+        if any(local + "\\" in cmd for cmd in cmds):
+            return True
+    return False
 
 
 def open_status(root: Path, pbip: str) -> str:
     """"yes" (opened from this folder), "maybe" (same name) or "no"."""
     folder = str(root).lower().rstrip("\\") + "\\"
     if any(folder in cmd for cmd in _OPEN_STATE["cmd"]):
+        return "yes"
+    if _remote_open(root):
         return "yes"
     stem = Path(pbip).stem.lower()
     if stem and any(stem in title for title in _OPEN_STATE["titles"]):
@@ -952,6 +1067,259 @@ def act_compare_dwh(body: dict) -> dict:
         return run_compare()
 
 
+# ------------------------------------------------------- nightly tables
+#
+# Freshness of the source databases and the manual rerun of the nightly
+# tables. The logic stays in the external rerun script (its --check --json
+# gives the analysis, run_status.json the progress of a run) and in the
+# restore watchdog (alert_state.json: active problems); the app only shows
+# them and starts the script.
+
+NIGHTLY_CHECK_SECONDS = 300
+NIGHTLY_STEP_RE = re.compile(r"^[a-z0-9_]{1,40}$")
+_NIGHTLY: dict = {}
+_NIGHTLY_WAKE = threading.Event()
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def nightly_cfg() -> dict:
+    """Paths of the rerun script, its Python and the watchdog state."""
+    cfg = CONFIG.get("nightly") or {}
+    hours = cfg.get("restore_hours") or [1, 7, 13, 19]
+    return {
+        "script": str(cfg.get("script") or "").strip(),
+        "python": str(cfg.get("python") or "").strip() or sys.executable,
+        "alert_state": str(cfg.get("alert_state") or "").strip(),
+        "restore_hours": [int(h) for h in hours],
+        "window_minutes": int(cfg.get("window_minutes") or 30),
+    }
+
+
+def pid_alive(pid: Any) -> bool:
+    """Is a process with this id still running (Windows)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    import ctypes
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return False
+    code = ctypes.c_ulong()
+    kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+    kernel32.CloseHandle(handle)
+    return code.value == 259  # STILL_ACTIVE
+
+
+def _nightly_env() -> dict:
+    return dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+
+
+def nightly_check() -> dict:
+    """Run the analysis of the rerun script (read only)."""
+    cfg = nightly_cfg()
+    if not cfg["script"]:
+        return {}
+    script = Path(cfg["script"])
+    try:
+        res = subprocess.run(
+            [cfg["python"], str(script), "--check", "--json"],
+            capture_output=True, timeout=180, cwd=script.parent,
+            env=_nightly_env(), creationflags=_NO_WINDOW)
+        out = res.stdout.decode("utf-8", "replace").strip()
+        if res.returncode or not out:
+            err = res.stderr.decode("utf-8", "replace").strip().splitlines()
+            data = {"ok": False,
+                    "error": (err[-1] if err else f"код {res.returncode}")[:400]}
+        else:
+            data = dict(json.loads(out.splitlines()[-1]), ok=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        data = {"ok": False, "error": str(exc)}
+    data["checked"] = now_iso()
+    _NIGHTLY["check"] = data
+    return data
+
+
+def nightly_alerts(cfg: dict) -> dict:
+    """Active problems of the restore watchdog."""
+    path = cfg["alert_state"]
+    if not path:
+        return {"enabled": False}
+    try:
+        st = Path(path).stat()
+        data = load_json(Path(path))
+    except (OSError, ValueError) as exc:
+        return {"enabled": True, "ok": False, "error": str(exc)}
+    active = [{"key": k, "title": v.get("title", k), "first": v.get("first")}
+              for k, v in (data.get("active") or {}).items()]
+    return {"enabled": True, "ok": True, "active": active,
+            "written": datetime.fromtimestamp(st.st_mtime).isoformat(
+                timespec="seconds"),
+            "restores": data.get("logged_restores") or {}}
+
+
+def _tail(path: Path, lines: int) -> list[str]:
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - 64000))
+            text = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    return text.splitlines()[-lines:]
+
+
+def nightly_run_status(cfg: dict, tail: int = 0) -> Optional[dict]:
+    """Progress of the last run (run_status.json of the script)."""
+    if not cfg["script"]:
+        return None
+    folder = Path(cfg["script"]).parent
+    run = None
+    try:
+        run = load_json(folder / "run_status.json")
+    except (OSError, ValueError):
+        pass
+    launched = _NIGHTLY.get("launched")
+    # The venv python.exe is a launcher: the script runs in a child process
+    # with another pid, so a run is matched by its start time instead.
+    if launched and (run is None
+                     or str(run.get("started") or "") < launched["time"]):
+        # Started by the app, but the script has not written its status:
+        # either it is still starting or it exited at once (busy, error).
+        proc = launched["proc"]
+        if proc.poll() is None:
+            return {"starting": True, "alive": True, "pid": launched["pid"],
+                    "started": launched["time"], "steps": [],
+                    "log_tail": []}
+        return {"alive": False, "pid": launched["pid"],
+                "started": launched["time"], "finished": now_iso(),
+                "result": "not_started", "steps": [],
+                "log_tail": _tail(folder / "logs" / "app_launch.log", 30)}
+    if run is None:
+        return None
+    run["alive"] = not run.get("finished") and pid_alive(run.get("pid"))
+    if not run.get("finished") and not run["alive"]:
+        run["result"] = "died"
+    if tail and run.get("log"):
+        run["log_tail"] = _tail(Path(run["log"]), tail)
+    return run
+
+
+def nightly_state() -> dict:
+    """Everything the header lamps and the nightly window need."""
+    cfg = nightly_cfg()
+    if not cfg["script"] and not cfg["alert_state"]:
+        return {"enabled": False}
+    run = nightly_run_status(cfg)
+    if run:
+        run.pop("log_tail", None)
+    return {
+        "enabled": True,
+        "check": _NIGHTLY.get("check"),
+        "alerts": nightly_alerts(cfg),
+        "run": run,
+        "restore_hours": cfg["restore_hours"],
+        "window_minutes": cfg["window_minutes"],
+    }
+
+
+def _nightly_watcher() -> None:
+    """Background analysis: every 5 minutes and right after a run."""
+    last, was_running = 0.0, False
+    while True:
+        try:
+            cfg = nightly_cfg()
+            if cfg["script"]:
+                run = nightly_run_status(cfg)
+                running = bool(run and run.get("alive"))
+                if (_NIGHTLY_WAKE.is_set()
+                        or time.time() - last >= NIGHTLY_CHECK_SECONDS
+                        or (was_running and not running)):
+                    _NIGHTLY_WAKE.clear()
+                    last = time.time()
+                    nightly_check()
+                was_running = running
+        except Exception:  # noqa: BLE001 - keep the loop alive
+            log.exception("nightly check failed")
+        _NIGHTLY_WAKE.wait(15)
+
+
+def act_nightly_check(body: dict) -> dict:
+    """Run the analysis now."""
+    nightly_check()
+    return nightly_state()
+
+
+def act_nightly_status(body: dict) -> dict:
+    """Progress of the current or last run with the end of its log."""
+    state = nightly_state()
+    if state.get("enabled"):
+        full = nightly_run_status(nightly_cfg(), tail=int(body.get("tail")
+                                                          or 60))
+        state["run"] = full
+    return state
+
+
+def act_nightly_run(body: dict) -> dict:
+    """Start the rerun script as an independent process.
+
+    It keeps running when the browser or the app is closed; progress is
+    read back from its run_status.json.
+    """
+    with LOCK:
+        cfg = nightly_cfg()
+        if not cfg["script"]:
+            raise AppError("nightly_not_configured")
+        run = nightly_run_status(cfg)
+        if run and run.get("alive"):
+            raise AppError("nightly_running")
+        mode = str(body.get("mode") or "")
+        args = ["--yes", "--notify"]
+        if mode == "all":
+            args.append("--all")
+        elif mode == "only":
+            steps = [str(s) for s in body.get("steps") or []]
+            if not steps or not all(NIGHTLY_STEP_RE.match(s) for s in steps):
+                raise AppError("nightly_no_steps")
+            args += ["--only", *steps]
+        elif mode != "needed":
+            raise AppError("nightly_no_steps")
+        if body.get("logistics_full"):
+            args.append("--logistics-full")
+        script = Path(cfg["script"])
+        logs = script.parent / "logs"
+        logs.mkdir(exist_ok=True)
+        out = open(logs / "app_launch.log", "wb")
+        try:
+            proc = subprocess.Popen(
+                [cfg["python"], str(script), *args], cwd=script.parent,
+                stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                env=_nightly_env(),
+                creationflags=_NO_WINDOW | getattr(
+                    subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        except OSError as exc:
+            raise AppError("nightly_start_failed", detail=str(exc)) from exc
+        finally:
+            out.close()
+        _NIGHTLY["launched"] = {"pid": proc.pid, "proc": proc,
+                                "time": now_iso()}
+        reg = load_registry()
+        journal(reg, "nightly_started", mode=mode,
+                steps=body.get("steps") or [],
+                logistics_full=bool(body.get("logistics_full")))
+        save_registry(reg)
+        return {"pid": proc.pid}
+
+
 # ------------------------------------------------------------ scanning
 
 def scan_env(env: str) -> dict[str, str]:
@@ -973,7 +1341,7 @@ def scan_env(env: str) -> dict[str, str]:
         dirnames[:] = [
             d for d in dirnames
             if not d.startswith(".")
-            and not BACKUP_RE.match(d)
+            and not backup_match(d)
             and d not in (ARCHIVE_DIR_NAME, REPORTS_ARCHIVE_DIR_NAME)
             and Path(dirpath, d) not in (ARCHIVE_ROOT, REPORTS_ARCHIVE_ROOT)
             and not d.lower().endswith((".semanticmodel", ".report"))
@@ -992,12 +1360,11 @@ def _instance_info(env: str, rel: str, pbip: str,
                    versions: list[dict]) -> dict:
     """Status of one report copy in one environment."""
     root = env_root(env) / rel
-    digest, mtime = project_hash(root)
+    digest, mtime, server = cached_project_info(root)
     match = next((v for v in versions if v["hash"] == digest), None)
     latest = _latest(versions)
     label_match = FOLDER_VERSION_RE.search(root.name)
     label = label_match.group(1) if label_match else None
-    server = read_server(root)
     want = ENVS[env]["server"]
     if match is None:
         status = "changed" if versions else "new"
@@ -1125,6 +1492,7 @@ def build_state() -> dict:
             "repo_url": CONFIG.get("repo_url", ""),
             "dwh": dwh_state(),
             "compare": compare_summary(),
+            "nightly": nightly_state(),
         }
 
 
@@ -1150,9 +1518,23 @@ def _ensure_closed(path: Path, force: bool) -> None:
                        path=str(path))
 
 
-def _is_project_item(child: Path) -> bool:
-    name = child.name.lower()
+def _is_project_name(name: str) -> bool:
+    """File or folder that belongs to a PBIP project (top level)."""
+    name = name.lower()
     return name.endswith(PROJECT_SUFFIXES) or name in PROJECT_EXTRA
+
+
+def _is_project_item(child: Path) -> bool:
+    return _is_project_name(child.name)
+
+
+def _ignore_foreign(root: Path) -> Any:
+    """copytree filter: at the project top level copy only project items."""
+    def ignore(src: str, names: list[str]) -> set:
+        if Path(src) != root:
+            return set()
+        return {n for n in names if not _is_project_name(n)}
+    return ignore
 
 
 def _rename_to_version(rep: dict, env: str, ver: str) -> str:
@@ -1275,8 +1657,8 @@ def _backup_label(name: str) -> str:
 
 
 def _backup_path(old: Path) -> Path:
-    """Free sibling name "<folder> backup YYYY-MM-DD[ (n)]"."""
-    base = f"{old.name} backup {datetime.now():%Y-%m-%d}"
+    """Free sibling name "backup_YYYY-MM-DD_<folder>[ (n)]"."""
+    base = f"backup_{datetime.now():%Y-%m-%d}_{old.name}"
     path, n = old.with_name(base), 2
     while path.exists():
         path, n = old.with_name(f"{base} ({n})"), n + 1
@@ -1288,7 +1670,7 @@ def _prune_backups(folder: Path, name: str) -> list[str]:
     label = _backup_label(name)
     found = []
     for child in folder.iterdir():
-        match = BACKUP_RE.match(child.name)
+        match = backup_match(child.name)
         if (match and child.is_dir()
                 and _backup_label(match.group("base")) == label):
             found.append(((match.group("date"), child.stat().st_mtime,
@@ -1326,7 +1708,7 @@ def _copy_one(reg: dict, rep: dict, ver: dict, src: Path,
 
     tmp = root / f"{TMP_PREFIX}{stamp()}"
     try:
-        shutil.copytree(src, tmp)
+        shutil.copytree(src, tmp, ignore=_ignore_foreign(Path(src)))
         if ENVS[env]["server"]:
             write_server(tmp, ENVS[env]["server"])
         digest, _ = project_hash(tmp)
@@ -1459,12 +1841,40 @@ def act_link(body: dict) -> dict:
         return {"report": rep["id"]}
 
 
-def act_autolink(body: dict) -> dict:
-    """Group found folders into reports by the .pbip file name.
+def _link_key(rel: str, pbip: str) -> tuple[str, str]:
+    """Grouping key and report title of a found folder.
 
-    A folder joins the report that already has a copy with the same
-    .pbip name, otherwise a new report is created. Ambiguous folders
-    (two with one name in one environment) stay unassigned.
+    "autolink_by": "folder" groups by the top folder under the
+    environment root (Yuki BI\\pbip -> "Yuki BI"); otherwise by the .pbip
+    file name.
+    """
+    if CONFIG.get("autolink_by") == "folder":
+        top = Path(rel).parts[0]
+        return top.lower(), top
+    return Path(pbip).stem.lower(), Path(pbip).stem
+
+
+def _pick_candidate(items: list[tuple[str, str]]) -> Optional[tuple]:
+    """One folder out of several of one report in one environment.
+
+    Backup copies are skipped; of the rest a folder named exactly "pbip"
+    wins. Still ambiguous -> None (left for manual linking).
+    """
+    if len(items) == 1:
+        return items[0]
+    rest = [i for i in items if "backup" not in Path(i[0]).name.lower()]
+    if len(rest) == 1:
+        return rest[0]
+    exact = [i for i in rest if Path(i[0]).name.lower() == FOLDER_PREFIX]
+    return exact[0] if len(exact) == 1 else None
+
+
+def act_autolink(body: dict) -> dict:
+    """Group found folders into reports (by top folder or .pbip name).
+
+    A folder joins the report that already has a copy with the same key,
+    otherwise a new report is created. Ambiguous folders (several of one
+    report in one environment) stay unassigned.
     """
     with LOCK:
         reg = load_registry()
@@ -1474,7 +1884,7 @@ def act_autolink(body: dict) -> dict:
             for env, rel in rep["instances"].items():
                 pbip = projects.get(env, {}).get(rel)
                 if pbip:
-                    by_stem.setdefault(Path(pbip).stem.lower(), rep)
+                    by_stem.setdefault(_link_key(rel, pbip)[0], rep)
         taken = {(e, r) for rep in reg["reports"]
                  for e, r in rep["instances"].items()}
         free: dict[tuple, list] = {}
@@ -1483,13 +1893,14 @@ def act_autolink(body: dict) -> dict:
             for rel, pbip in projects[env].items():
                 if (env, rel) in taken or rel in ignored:
                     continue
-                free.setdefault((Path(pbip).stem.lower(), env), []).append(
-                    (rel, Path(pbip).stem))
+                key, title = _link_key(rel, pbip)
+                free.setdefault((key, env), []).append((rel, title))
         linked = 0
         for (stem, env), items in sorted(free.items()):
-            if len(items) != 1:
+            picked = _pick_candidate(items)
+            if picked is None:
                 continue
-            rel, title = items[0]
+            rel, title = picked
             rep = by_stem.get(stem)
             if rep is None:
                 rep = {"id": new_report_id(reg, title), "name": title,
@@ -1798,6 +2209,8 @@ def act_open(body: dict) -> dict:
         rep = find_report(reg, body["report"])
         path = _instance_path(rep, body["env"])
     if body.get("what") == "report":
+        if ENVS[body["env"]]["prod"]:
+            raise AppError("prod_no_desktop", env=body["env"])
         pbips = list(path.glob("*.pbip"))
         if not pbips:
             raise AppError("folder_missing", path=str(path))
@@ -1960,6 +2373,9 @@ ACTIONS = {
     "code_status": act_code_status,
     "code_commit_push": act_code_commit_push,
     "code_pull": act_code_pull,
+    "nightly_check": act_nightly_check,
+    "nightly_status": act_nightly_status,
+    "nightly_run": act_nightly_run,
 }
 
 
@@ -1988,7 +2404,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("#")[0] in ("/", "/index.html"):
             page = (STATIC_DIR / "index.html").read_bytes()
             self._send(200, page, "text/html; charset=utf-8")
-        elif self.path == "/api/state":
+        elif self.path.split("?")[0] == "/api/state":
+            if "fresh=1" in self.path:
+                _HASH_CACHE.clear()
             try:
                 self._send(200, build_state())
             except Exception as exc:  # noqa: BLE001 - shown in the UI
@@ -2015,6 +2433,9 @@ class Handler(BaseHTTPRequestHandler):
         if action is None:
             self._send(404, {"code": "not_found", "params": {}})
             return
+        if not name.startswith(("nightly_", "get_config", "test_",
+                                "refresh_dwh", "compare_dwh")):
+            _HASH_CACHE.clear()  # the action may change report folders
         try:
             size = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(size) or b"{}")
@@ -2045,6 +2466,10 @@ def main() -> None:
         return
     threading.Thread(target=_open_watcher, daemon=True).start()
     threading.Thread(target=_dwh_watcher, daemon=True).start()
+    threading.Thread(target=_nightly_watcher, daemon=True).start()
+    # First read of network report folders takes a while: warm the cache
+    # before the page asks for it.
+    threading.Thread(target=build_state, daemon=True).start()
     log.info("started %s on %s", __version__, url)
     if "--no-browser" not in sys.argv:
         webbrowser.open(url)

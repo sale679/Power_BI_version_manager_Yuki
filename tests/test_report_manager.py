@@ -129,20 +129,32 @@ class ReportManagerTest(unittest.TestCase):
             if n:
                 self.assertIsNone(res["results"][0]["archived"])
                 self.assertRegex(res["results"][0]["backup"],
-                                 r"v1\.%d backup \d{4}-\d{2}-\d{2}" % (n - 1)
-                                 + r"( \(\d+\))?$")
+                                 r"backup_\d{4}-\d{2}-\d{2}_pbip Sales "
+                                 r"v1\.%d( \(\d+\))?$" % (n - 1))
         state = rm.build_state()
         self.assertEqual(state["reports"][0]["instances"]["PROD"]["version"],
                          "1.6")
         self.assertEqual(state["unassigned"], [])
         folder = self.roots["prod"] / "Sales"
-        backups = sorted(p.name for p in folder.iterdir()
+        backups = sorted(rm.BACKUP_RE.match(p.name).group("base")
+                         for p in folder.iterdir()
                          if rm.BACKUP_RE.match(p.name))
         self.assertEqual(len(backups), 5)
         # 6 replacements, 5 kept: FIFO dropped the oldest (v1.0)
-        self.assertEqual([b.split(" backup")[0] for b in backups],
+        self.assertEqual(backups,
                          [f"pbip Sales v1.{n}" for n in range(1, 6)])
         self.assertFalse((self.base / "archive" / "sales" / "PROD").exists())
+
+    def test_backup_names_both_conventions_skipped(self) -> None:
+        for name in ("backup_2026-11-25_pbip", "backup_2026-11-26_guard",
+                     "pbip Sales v1.0 backup 2026-11-29 (2)"):
+            self.assertIsNotNone(rm.backup_match(name), name)
+            make_project(self.roots["test"] / "Sales" / name, "Sales")
+        self.assertNotIn("Sales\backup_2026-11-25_pbip",
+                         rm.scan_env("TEST"))
+        self.assertTrue(all("backup" not in rel
+                            for rel in rm.scan_env("TEST")))
+        self.assertIsNone(rm.backup_match("pbip Sales v1.0"))
 
     def test_duplicate_version_number_rejected(self) -> None:
         rm.act_fix_version({"report": "sales", "env": "DEV",
@@ -380,6 +392,45 @@ class ReportManagerTest(unittest.TestCase):
         rm.act_remove_report({"report": "sales", "confirm": "Удалить"})
         self.assertEqual(list((self.base / "reports_archive").iterdir()), [])
         self.assertEqual(rm.build_state()["archived"], [])
+
+
+class RemoteOpenAndNightlyTest(unittest.TestCase):
+    """Desktop open on the env server; nightly run arguments."""
+
+    def setUp(self) -> None:
+        rm.apply_config({"envs": [
+            {"code": "DEV", "title": "Dev", "kind": "network",
+             "host": "YK-10", "share": "E$\\Up\\1_Dev",
+             "server_path": "E:\\Up\\1_Dev"}]})
+        rm._REMOTE_OPEN.clear()
+
+    def tearDown(self) -> None:
+        rm._REMOTE_OPEN.clear()
+        rm._NIGHTLY.clear()
+
+    def test_remote_open_maps_unc_to_server_path(self) -> None:
+        folder = Path("\\\\YK-10\\E$\\Up\\1_Dev\\Sales\\pbip")
+        self.assertFalse(rm._remote_open(folder))
+        rm._REMOTE_OPEN["yk-10"] = [
+            '"c:\\pbi\\pbidesktop.exe" "e:\\up\\1_dev\\sales\\pbip\\s.pbip"']
+        self.assertTrue(rm._remote_open(folder))
+        self.assertEqual(rm.open_status(folder, "s.pbip"), "yes")
+        other = Path("\\\\YK-10\\E$\\Up\\1_Dev\\Sales\\pbip old")
+        self.assertFalse(rm._remote_open(other))
+
+    def test_nightly_run_validates_steps(self) -> None:
+        base = Path(tempfile.mkdtemp(prefix="rm_nightly_"))
+        try:
+            script = base / "rerun.py"
+            script.write_text("", encoding="utf-8")
+            rm.CONFIG["nightly"] = {"script": str(script)}
+            with self.assertRaises(rm.AppError) as err:
+                rm.act_nightly_run({"mode": "only", "steps": ["x; rm"]})
+            self.assertEqual(err.exception.code, "nightly_no_steps")
+            with self.assertRaises(rm.AppError):
+                rm.act_nightly_run({"mode": "bogus"})
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
 
 
 if __name__ == "__main__":

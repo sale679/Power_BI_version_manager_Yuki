@@ -1,6 +1,7 @@
 # Local settings and data of each computer
 config.json
 registry.json
+registry.backup_*.json
 *.tmp
 *.log
 

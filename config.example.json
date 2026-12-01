@@ -1,36 +1,60 @@
 {
   "port": 8765,
-  "server_param": "Server",
+  "server_param": "Сервер",
   "archive_root": "",
   "archive_dir_name": "_archive",
   "archive_keep": 10,
   "backup_keep": 5,
   "reports_archive_root": "",
   "reports_archive_dir_name": "_archived_reports",
-  "repo_url": "",
+  "repo_url": "https://github.com/sale679/Power_BI_version_manager_Yuki",
   "dwh": [],
+  "autolink_by": "folder",
+  "nightly": {
+    "script": "E:\\Power BI\\PythonScripts\\pythonProject\\RERUN_NIGHTLY\\rerun_nightly.py",
+    "python": "E:\\Power BI\\PythonScripts\\pythonProject\\.venv\\Scripts\\python.exe",
+    "alert_state": "E:\\Power BI\\PythonScripts\\pythonProject\\ALERTS\\alert_state.json",
+    "restore_hours": [
+      1,
+      7,
+      13,
+      19
+    ],
+    "window_minutes": 30
+  },
   "envs": [
     {
       "code": "DEV",
       "title": "Разработка",
-      "kind": "local",
-      "root": "",
+      "kind": "network",
+      "host": "YK-10",
+      "share": "E$\\MS BI Exchange\\UpLoad\\1_Dev",
+      "server_path": "E:\\MS BI Exchange\\UpLoad\\1_Dev",
+      "account": "",
       "server": "",
-      "prod": false
+      "prod": false,
+      "backup": false
     },
     {
       "code": "TEST",
       "title": "Тест",
-      "kind": "local",
-      "root": "",
+      "kind": "network",
+      "host": "YK-10",
+      "share": "E$\\MS BI Exchange\\UpLoad\\2_Test",
+      "server_path": "E:\\MS BI Exchange\\UpLoad\\2_Test",
+      "account": "",
       "server": "",
-      "prod": false
+      "prod": false,
+      "backup": false
     },
     {
       "code": "PROD",
       "title": "Прод",
-      "kind": "local",
-      "root": "",
+      "kind": "network",
+      "host": "YK-10",
+      "share": "E$\\MS BI Exchange\\UpLoad\\3_Prod",
+      "server_path": "E:\\MS BI Exchange\\UpLoad\\3_Prod",
+      "account": "",
       "server": "",
       "prod": true,
       "backup": true
