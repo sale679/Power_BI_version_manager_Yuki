@@ -1503,14 +1503,14 @@ function drawSettings() {
     const kind = e.kind || "local";
     const fixed = SAVED_CODES.has(e.code);
     const pathPart = kind === "network" ? `
-        <div class="c4"><span class="flabel">Имя сервера</span><input type="text" data-ei="${k}" data-ef="host" value="${esc(e.host || "")}" placeholder="server.domain.lan"></div>
-        <div class="c3"><span class="flabel">Общая папка (share)</span><input type="text" data-ei="${k}" data-ef="share" value="${esc(e.share || "")}" placeholder="Prod_BI"></div>
-        <div class="c5"><span class="flabel">Путь к папке на самом сервере</span><input type="text" data-ei="${k}" data-ef="server_path" value="${esc(e.server_path || "")}" placeholder="C:\\Power BI\\Prod_BI"></div>
-        <div class="c5"><span class="flabel">Учётка на сервере (как в whoami)</span><input type="text" data-ei="${k}" data-ef="account" value="${esc(e.account || "")}" placeholder="server\\user"></div>
+        <div class="c4"><span class="flabel">Имя сервера</span><input type="text" data-ei="${k}" data-ef="host" value="${esc(e.host || "")}" placeholder="YK-10"></div>
+        <div class="c3"><span class="flabel">Общая папка (share)</span><input type="text" data-ei="${k}" data-ef="share" value="${esc(e.share || "")}" placeholder="E$\\MS BI Exchange\\UpLoad\\3_Prod"></div>
+        <div class="c5"><span class="flabel">Путь к папке на самом сервере</span><input type="text" data-ei="${k}" data-ef="server_path" value="${esc(e.server_path || "")}" placeholder="E:\\MS BI Exchange\\UpLoad\\3_Prod"></div>
+        <div class="c5"><span class="flabel">Учётка на сервере (как в whoami)</span><input type="text" data-ei="${k}" data-ef="account" value="${esc(e.account || "")}" placeholder="YK-10\\user"></div>
         <div class="c7" style="grid-column: span 7"><span class="flabel">Путь, по которому приложение открывает папку</span>
           <div class="muted" style="padding-top:7px;font-family:Consolas,monospace">${esc(rootPreview(e)) || "— заполните сервер и общую папку —"}</div></div>`
       : `<div class="c12"><span class="flabel">${kind === "manual" ? "Папка, где собирать пакет для переноса" : "Папка с отчётами"}</span>
-          <input type="text" data-ei="${k}" data-ef="root" value="${esc(e.root || "")}" placeholder="C:\\Power BI\\Dev  или  \\\\server\\share"></div>`;
+          <input type="text" data-ei="${k}" data-ef="root" value="${esc(e.root || "")}" placeholder="E:\\Power BI\\Dev  или  \\\\YK-10\\E$\\MS BI Exchange\\UpLoad\\1_Dev"></div>`;
     return `<div class="envcard">
       <div class="top">${envTag(e.code || "?")}<b>${esc(e.title || "Новая среда")}</b><div class="grow"></div>
         <button class="ibtn" data-sact="up" data-ei="${k}" title="Выше" ${k === 0 ? "disabled" : ""}>${ICON.up}</button>
@@ -1543,7 +1543,7 @@ function drawSettings() {
     <button class="btn sm" data-sact="add">+ Добавить среду</button>
     <h4>Общие</h4>
     <div class="fgrid">
-      <div class="c4"><span class="flabel">Имя параметра сервера в модели</span><input type="text" id="sParam" value="${esc(CFG.server_param || "")}" placeholder="Server">
+      <div class="c4"><span class="flabel">Имя параметра сервера в модели</span><input type="text" id="sParam" value="${esc(CFG.server_param || "")}" placeholder="Сервер">
         <div class="muted" style="margin-top:4px">как в expressions.tmdl: <code>expression ИМЯ = "dev"</code></div></div>
       <div class="c6"><span class="flabel">Папка архива прежних копий</span><input type="text" id="sArch" value="${esc(CFG.archive_root || "")}" placeholder="${esc(INFO.archive_default)}">
         <div class="muted" style="margin-top:4px">пусто — рядом с приложением. Для сетевой среды архив лежит на том же сервере.</div></div>
@@ -1563,7 +1563,7 @@ function drawSettings() {
         <button class="ibtn" data-sact="dwhdel" data-ei="${k}" title="Убрать">${ICON.x}</button></div>
       <div class="fgrid">
         <div class="c3"><span class="flabel">Название</span><input type="text" data-di="${k}" data-df="title" value="${esc(d.title || "")}" placeholder="DWH прод"></div>
-        <div class="c4"><span class="flabel">SQL Server</span><input type="text" data-di="${k}" data-df="server" value="${esc(d.server || "")}" placeholder="localhost или server.lan"></div>
+        <div class="c4"><span class="flabel">SQL Server</span><input type="text" data-di="${k}" data-df="server" value="${esc(d.server || "")}" placeholder="YK-11"></div>
         <div class="c3"><span class="flabel">База</span><input type="text" data-di="${k}" data-df="database" value="${esc(d.database || "")}" placeholder="Yuki-BI"></div>
         <div class="c2"><span class="flabel">Тревога через, ч</span><input type="text" data-di="${k}" data-df="stale_hours" value="${esc(d.stale_hours ?? 24)}"></div>
         <div class="c3"><span class="flabel">SQL-логин (необязательно)</span><input type="text" data-di="${k}" data-df="user" value="${esc(d.user || "")}" placeholder="пусто — Windows"></div>
@@ -1572,7 +1572,7 @@ function drawSettings() {
         <div class="c6" style="display:flex;align-items:flex-end;justify-content:flex-end">
           <button class="btn sm" data-sact="dwhtest" data-ei="${k}">${ICON.check}Проверить</button></div>
         <div class="c12"><span class="flabel">Папка с кодом DWH (git), необязательно — для сверки версии кода</span>
-          <input type="text" data-di="${k}" data-df="code_path" value="${esc(d.code_path || "")}" placeholder="C:\\DWH  или  \\\\server\\share\\DWH"></div>
+          <input type="text" data-di="${k}" data-df="code_path" value="${esc(d.code_path || "")}" placeholder="E:\\DWH  или  \\\\YK-11\\share\\DWH"></div>
         <div class="c12"><span class="flabel">Запрос (необязательно) — одна строка с колонкой last_update; errors и running — по желанию</span>
           <textarea data-di="${k}" data-df="query" rows="2" style="width:100%;font:12px Consolas,monospace" placeholder="пусто — из raw.etl_log: последняя успешная загрузка, ошибки и идущие шаги последнего прогона">${esc(d.query || "")}</textarea></div>
       </div>
