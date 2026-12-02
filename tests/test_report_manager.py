@@ -74,6 +74,46 @@ class ReportManagerTest(unittest.TestCase):
         self.assertEqual(inst["status"], "ok")
         self.assertTrue(inst["rel"].endswith("pbip Sales v1.0"))
 
+    def _pages(self, active: str) -> Path:
+        pages = (self.roots["dev"] / "Sales" / "pbip" / "Sales.Report"
+                 / "definition" / "pages")
+        pages.mkdir(parents=True, exist_ok=True)
+        (pages / "pages.json").write_text(json.dumps(
+            {"pageOrder": ["a", "b"], "activePageName": active},
+            indent=2), encoding="utf-8")
+        return pages / "pages.json"
+
+    def test_hash_ignores_active_page(self) -> None:
+        src = self.roots["dev"] / "Sales" / "pbip"
+        self._pages("a")
+        before, _ = rm.project_hash(src)
+        self._pages("b")
+        self.assertEqual(rm.project_hash(src)[0], before)
+        pages = self._pages("b")
+        pages.write_text(json.dumps(
+            {"pageOrder": ["a", "b", "new"], "activePageName": "b"},
+            indent=2), encoding="utf-8")
+        self.assertNotEqual(rm.project_hash(src)[0], before)
+
+    def test_hash_migration_keeps_status(self) -> None:
+        src = self.roots["dev"] / "Sales" / "pbip"
+        self._pages("a")
+        reg = rm.load_registry()
+        reg["versions"]["sales"] = [{
+            "version": "1.0", "hash": rm.project_hash(src, algo=1)[0],
+            "time": rm.now_iso(), "comment": ""}]
+        rm.save_registry(reg)
+        self.assertEqual(self.instances()["DEV"]["status"], "changed")
+        reg = rm.load_registry()
+        self.assertTrue(rm.migrate_hashes(reg))
+        self.assertEqual(reg["hash_algo"], rm.HASH_ALGO)
+        rm.save_registry(reg)
+        self.assertEqual(self.instances()["DEV"]["status"], "ok")
+        self._pages("b")
+        self.assertEqual(self.instances()["DEV"]["status"], "ok")
+        self.assertFalse(rm.migrate_hashes(rm.load_registry()))
+
+
     def test_hash_ignores_server_and_local_cache(self) -> None:
         src = self.roots["dev"] / "Sales" / "pbip"
         before, _ = rm.project_hash(src)

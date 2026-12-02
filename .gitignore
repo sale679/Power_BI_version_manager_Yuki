@@ -15,3 +15,9 @@ archive/
 # IDE
 .idea/
 .vscode/
+
+# Power BI sign-in (encrypted with DPAPI, per computer)
+pbi_token.bin
+
+# Local backups of settings and registry
+*.bak_*

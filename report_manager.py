@@ -24,12 +24,14 @@ import sys
 import threading
 import time
 import webbrowser
-from datetime import datetime
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 
-__version__ = "2.0.0"
+import pbi_service as pbi
+
+__version__ = "2.1.0"
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = APP_DIR / "config.json"
@@ -37,6 +39,7 @@ CONFIG_EXAMPLE = APP_DIR / "config.example.json"
 REGISTRY_FILE = APP_DIR / "registry.json"
 STATIC_DIR = APP_DIR / "static"
 LOG_FILE = APP_DIR / "report_manager.log"
+TOKEN_FILE = APP_DIR / "pbi_token.bin"
 
 TMP_PREFIX = ".rm_tmp_"
 FOLDER_PREFIX = "pbip"
@@ -104,6 +107,8 @@ REPORTS_ARCHIVE_DIR_NAME = "_archived_reports"
 DELETE_WORD = "Удалить"
 DEL_PREFIX = ".rm_del_"
 LOCK = threading.RLock()
+AUTH = pbi.Auth(TOKEN_FILE)
+FAB = pbi.Fabric(AUTH)
 
 
 def network_root(env: dict) -> str:
@@ -128,7 +133,12 @@ def normalize_env(env: dict) -> dict:
     }
     # Back up the current copy next to it before replacing (default: prod).
     out["backup"] = bool(env.get("backup", out["prod"]))
-    for key in ("host", "share", "server_path", "account"):
+    # Published to Power BI; the workspace is chosen per report when
+    # linking, pbi_workspace is only the default.
+    out["pbi_publish"] = bool(env.get("pbi_publish",
+                                      bool(env.get("pbi_workspace"))))
+    for key in ("host", "share", "server_path", "account",
+                "pbi_workspace", "pbi_app_url"):
         out[key] = str(env.get(key, "")).strip()
     if out["kind"] == "network":
         out["root"] = network_root(out)
@@ -158,6 +168,9 @@ def apply_config(cfg: dict) -> None:
                             else APP_DIR / "archived_reports")
     REPORTS_ARCHIVE_DIR_NAME = str(cfg.get("reports_archive_dir_name")
                                    or "_archived_reports")
+    power = cfg.get("powerbi") or {}
+    AUTH.configure(str(power.get("tenant_id", "")),
+                   str(power.get("client_id", "")))
 
 
 def load_config() -> None:
@@ -189,6 +202,13 @@ def validate_config(cfg: dict) -> dict:
             raise AppError("cfg_no_host", code=env["code"])
         if '"' in env["server"]:
             raise AppError("bad_server", value=env["server"])
+        env["pbi_app_url"] = _safe_url(env["pbi_app_url"])
+    power = cfg.get("powerbi") or {}
+    tenant = str(power.get("tenant_id", "")).strip()
+    client = str(power.get("client_id", "")).strip()
+    for value in (tenant, client):
+        if value and not pbi.GUID_RE.match(value):
+            raise AppError("cfg_bad_guid", value=value)
     try:
         keep = max(1, int(cfg.get("archive_keep", 10)))
     except (TypeError, ValueError) as exc:
@@ -212,6 +232,7 @@ def validate_config(cfg: dict) -> dict:
             cfg.get("reports_archive_dir_name") or "").strip()
         or "_archived_reports",
         "repo_url": _safe_url(cfg.get("repo_url")),
+        "powerbi": {"tenant_id": tenant, "client_id": client},
         "envs": envs,
         "dwh": [normalize_dwh(s) for s in cfg.get("dwh", [])
                 if str(s.get("server", "")).strip()],
@@ -253,6 +274,7 @@ def load_registry() -> dict:
     reg = load_json(REGISTRY_FILE) if REGISTRY_FILE.exists() else {}
     for key, empty in (("reports", []), ("versions", {}),
                        ("prod_transfers", {}), ("ignored", {}),
+                       ("service", {}), ("service_apps", {}),
                        ("journal", [])):
         reg.setdefault(key, empty)
     return reg
@@ -318,33 +340,45 @@ def new_report_id(reg: dict, name: str) -> str:
 # ------------------------------------------------------------ hashing
 
 _DIGEST_CACHE: dict = {}
+# The page open in Desktop when the report was saved: not a change.
+ACTIVE_PAGE_RE = re.compile(r'("activePageName"\s*:\s*")[^"]*(")')
+HASH_ALGO = 2   # 2: activePageName in pages.json is masked too
 
 
-def _file_digest(path: Path, normalize: bool,
+def _file_digest(path: Path, kind: str,
                  st: Optional[os.stat_result] = None) -> bytes:
-    """SHA-256 of a file; server value masked in expressions.tmdl."""
+    """SHA-256 of a file with volatile values masked.
+
+    kind: "expressions" - server parameter value; "pages" - the active
+    page; "" - the file as is.
+    """
     st = st or path.stat()
-    key = (str(path), st.st_size, st.st_mtime_ns, normalize,
+    key = (str(path), st.st_size, st.st_mtime_ns, kind,
            SERVER_RE.pattern)
     cached = _DIGEST_CACHE.get(key)
     if cached is not None:
         return cached
     data = path.read_bytes()
-    if normalize:
+    if kind:
         text = data.decode("utf-8", errors="surrogateescape")
-        text = SERVER_RE.sub(r'\1<server>\3', text)
+        if kind == "expressions":
+            text = SERVER_RE.sub(r'\1<server>\3', text)
+        else:
+            text = ACTIVE_PAGE_RE.sub(r'\1<page>\2', text)
         data = text.encode("utf-8", errors="surrogateescape")
     digest = hashlib.sha256(data).digest()
     _DIGEST_CACHE[key] = digest
     return digest
 
 
-def project_hash(root: Path) -> tuple[str, float]:
+def project_hash(root: Path, algo: int = HASH_ALGO) -> tuple[str, float]:
     """Content hash of a PBIP folder and latest file mtime.
 
     Local Desktop files (.pbi folders: cache, local settings) are
-    ignored, and the server parameter value is masked, so copies of one
-    version in different environments get the same hash.
+    ignored, the server parameter value and the page that was open on
+    save are masked, so copies of one version in different environments
+    get the same hash. algo=1 - the old hash (active page included), for
+    the one-time migration of stored hashes.
     """
     sha = hashlib.sha256()
     latest = 0.0
@@ -367,16 +401,68 @@ def project_hash(root: Path) -> tuple[str, float]:
         for entry in files:
             st = entry.stat()
             rel = (rel_dir + entry.name).lower()
+            low = entry.name.lower()
+            kind = ("expressions" if low == "expressions.tmdl"
+                    else "pages" if low == "pages.json" and algo >= 2
+                    else "")
             sha.update(rel.encode("utf-8") + b"\0")
-            sha.update(_file_digest(Path(entry.path),
-                                    entry.name.lower() == "expressions.tmdl",
-                                    st))
+            sha.update(_file_digest(Path(entry.path), kind, st))
             latest = max(latest, st.st_mtime)
         for entry in dirs:
             walk(Path(entry.path), rel_dir + entry.name + "/", False)
 
     walk(root, "", True)
     return sha.hexdigest(), latest
+
+
+def migrate_hashes(reg: dict) -> bool:
+    """Recompute stored version hashes after a change of the hash.
+
+    Each existing copy (environment folders and version archives) is
+    hashed the old and the new way; a version whose stored hash equals
+    the old one gets the new one. Done once: when every folder was
+    readable, reg["hash_algo"] is set. Safe to repeat. Returns True if
+    the registry changed.
+    """
+    if reg.get("hash_algo", 1) >= HASH_ALGO:
+        return False
+    folders, unreachable = [], False
+    for rep in reg["reports"]:
+        for env, rel in rep.get("instances", {}).items():
+            if env in ENVS and ENVS[env]["root"] and rel:
+                folders.append((rep["id"], env_root(env) / rel))
+        for env in ENV_ORDER:
+            if not ENVS[env]["root"]:
+                continue
+            base = archive_base(env) / rep["id"] / env
+            try:
+                folders += [(rep["id"], p) for p in base.iterdir()
+                            if p.is_dir()]
+            except FileNotFoundError:
+                pass
+            except OSError:
+                unreachable = True
+    changed = 0
+    for rep_id, folder in folders:
+        try:
+            if not folder.is_dir():
+                continue
+            old, _ = project_hash(folder, algo=1)
+            new, _ = project_hash(folder)
+        except OSError:
+            unreachable = True
+            continue
+        if old == new:
+            continue
+        for ver in reg["versions"].get(rep_id, []):
+            if ver.get("hash") == old:
+                ver["hash"] = new
+                changed += 1
+    if not unreachable:
+        reg["hash_algo"] = HASH_ALGO
+    log.info("hash migration: %d version(s) updated%s", changed,
+             "" if not unreachable else ", some folders unreachable")
+    return bool(changed) or not unreachable
 
 
 NETWORK_HASH_TTL = 60
@@ -1464,6 +1550,7 @@ def build_state() -> dict:
                                    key=lambda v: version_key(v["version"]),
                                    reverse=True),
                 "instances": instances,
+                "service": _service_info(reg, rep, instances),
                 "prod": reg["prod_transfers"].get(rep["id"], []),
             })
 
@@ -1493,6 +1580,7 @@ def build_state() -> dict:
             "dwh": dwh_state(),
             "compare": compare_summary(),
             "nightly": nightly_state(),
+            "pbi": pbi_state(),
         }
 
 
@@ -2270,6 +2358,7 @@ def act_get_config(body: dict) -> dict:
             "archive_default": str(APP_DIR / "archive"),
             "reports_archive_default": str(APP_DIR / "archived_reports"),
             "version": __version__,
+            "pbi": AUTH.status(),
         },
     }
 
@@ -2347,7 +2436,593 @@ def act_test_path(body: dict) -> dict:
                 "detail": str(exc)}
 
 
+# ------------------------------------------------------ Power BI Service
+#
+# reg["service"][report_id][env] = {
+#   "workspace_id", "workspace", "report_id", "model_id", "name",
+#   "published": {"version", "hash", "date", "user", "refresh"},
+#   "check": {"date", "hash", "version", "server", "diff", "refresh",
+#             "error"}}
+# "hash" is pbi.content_hash of the normalised definition files: the
+# same function for the local folder and for what getDefinition returns.
+
+JOBS: dict[str, dict] = {}
+_JOB_LOCK = threading.Lock()
+_SNAP_CACHE: dict[str, tuple[dict, str]] = {}
+
+
+def pbi_envs() -> list[str]:
+    """Environments published to Power BI Service."""
+    return [c for c in ENV_ORDER if ENVS[c].get("pbi_publish")]
+
+
+def _local_content(root: Path) -> tuple[dict, str]:
+    """Content map and hash of a local project, cached by its hash."""
+    digest, _ = project_hash(root)
+    key = digest + "|" + SERVER_RE.pattern
+    cached = _SNAP_CACHE.get(key)
+    if cached is None:
+        _, _, cmap = pbi.local_snapshot(root, SERVER_RE)
+        cached = (cmap, pbi.content_hash(cmap))
+        if len(_SNAP_CACHE) > 400:
+            _SNAP_CACHE.clear()
+        _SNAP_CACHE[key] = cached
+    return cached
+
+
+def _service_info(reg: dict, rep: dict, instances: dict) -> dict:
+    """What the UI shows about the published copies of a report."""
+    out = {}
+    entries = reg["service"].get(rep["id"], {})
+    for env in pbi_envs():
+        entry = entries.get(env) or {}
+        info = {
+            "linked": bool(entry.get("report_id")),
+            "workspace": entry.get("workspace")
+            or ENVS[env]["pbi_workspace"],
+            "workspace_id": entry.get("workspace_id"),
+            "report_id": entry.get("report_id"),
+            "name": entry.get("name"),
+            "published": entry.get("published"),
+            "check": entry.get("check"),
+            "local_same": None,
+        }
+        inst = instances.get(env)
+        check = entry.get("check") or {}
+        want = ENVS[env]["server"]
+        server_ok = (not want or check.get("server") is None
+                     or check.get("server") == want)
+        if inst and inst.get("exists") and check.get("hash"):
+            try:
+                _, local_hash = _local_content(env_root(env) / inst["rel"])
+                # Same content but another server = another environment's
+                # copy (test and prod differ only by the server).
+                info["local_same"] = (local_hash == check["hash"]
+                                      and server_ok)
+            except (OSError, pbi.PbiError) as exc:
+                log.warning("local content %s %s: %s", rep["id"], env, exc)
+        out[env] = info
+    _shared_targets(entries, out)
+    _app_targets(reg, entries, out)
+    return out
+
+
+def _utc(stamp_: str) -> Optional[datetime]:
+    """Aware UTC time of an ISO stamp; naive stamps are local time."""
+    if not stamp_:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(stamp_).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
+def _app_targets(reg: dict, entries: dict, out: dict) -> None:
+    """The Power BI app holding each published report and whether the
+    app was updated after the last publication into that report."""
+    apps = (reg.get("service_apps") or {}).get("apps") or []
+    for info in out.values():
+        rid = (info["report_id"] or "").lower()
+        ws = (info["workspace_id"] or "").lower()
+        if not rid:
+            continue
+        app = (next((a for a in apps if rid in a.get("reports", [])), None)
+               or next((a for a in apps if ws
+                        and a.get("workspace_id") == ws), None))
+        if not app:
+            continue
+        # Latest publication into this service report from any
+        # environment (test and prod may share one report).
+        pubs = [_utc((x.get("published") or {}).get("date", ""))
+                for x in entries.values()
+                if (x.get("report_id") or "").lower() == rid]
+        pubs = [d for d in pubs if d]
+        updated = _utc(app.get("last_update") or "")
+        info["app"] = {
+            "id": app.get("id"), "name": app.get("name"),
+            "last_update": app.get("last_update"),
+            # None - the app's reports are not known.
+            "in_app": (rid in app["reports"]) if "reports" in app
+            else None,
+            "stale": bool(pubs and updated and max(pubs) > updated),
+        }
+
+
+_APPS_TTL = 30.0      # seconds between two reads of the apps list
+_apps_read_at = 0.0
+
+
+def _apps_after_consent() -> None:
+    """Read the apps once the new consent has settled at Microsoft."""
+    def run() -> None:
+        for delay in (5, 15, 40):
+            time.sleep(delay)
+            if not refresh_apps(force=True).get("error"):
+                return
+    threading.Thread(target=run, daemon=True).start()
+
+
+AUTH.on_consent = _apps_after_consent
+
+
+def refresh_apps(force: bool = False) -> dict:
+    """Read the apps list from the service into the registry."""
+    global _apps_read_at
+    if not force and time.time() - _apps_read_at < _APPS_TTL:
+        with LOCK:
+            return load_registry()["service_apps"]
+    _apps_read_at = time.time()
+    if not AUTH.status()["signed_in"]:
+        return {}
+    try:
+        data = {"date": now_iso(), "apps": FAB.apps(), "error": None}
+    except pbi.PbiError as exc:
+        log.warning("apps: %s", exc)
+        data = {"date": now_iso(), "apps": None,
+                "error": {"code": exc.code, "params": exc.params}}
+    with LOCK:
+        reg = load_registry()
+        if data["apps"] is None:      # keep the last good list
+            data["apps"] = reg["service_apps"].get("apps") or []
+        reg["service_apps"] = data
+        save_registry(reg)
+    return data
+
+
+def _shared_targets(entries: dict, out: dict) -> None:
+    """Environments published into the same service report.
+
+    Several environments may update one report (one link for users):
+    "source" is the environment whose publication is in the service now
+    (the latest own publication whose content is still there),
+    "shared_with" the other environments bound to the same report.
+    """
+    for env, info in out.items():
+        rid = info["report_id"]
+        if not rid:
+            continue
+        same = [e for e, x in entries.items()
+                if x.get("report_id") == rid and e in ENVS]
+        info["shared_with"] = [e for e in same if e != env]
+        info["shared_prod"] = any(ENVS[e]["prod"] for e in same)
+        check = info.get("check") or {}
+        info["source"] = None
+        cands = []
+        for e in same:
+            pub = entries[e].get("published") or {}
+            want = ENVS[e]["server"]
+            if (check.get("hash") and pub.get("hash") == check["hash"]
+                    and (not want or check.get("server") in (None, want))):
+                cands.append((pub.get("seq", 0.0), pub.get("date", ""), e))
+        if cands:
+            info["source"] = max(cands)[2]
+
+
+def pbi_state() -> dict:
+    """Sign-in state and running jobs for the top bar."""
+    with _JOB_LOCK:
+        jobs = sorted(JOBS.values(), key=lambda j: j["started"])[-5:]
+        jobs = [dict(j, items=list(j["items"])) for j in jobs]
+    return {"envs": pbi_envs(), "auth": AUTH.status(), "jobs": jobs}
+
+
+def _job_start(kind: str, tasks: list[dict],
+               worker: Any) -> dict:
+    """Run tasks one by one in a background thread; one job at a time."""
+    with _JOB_LOCK:
+        if any(j["status"] == "running" for j in JOBS.values()):
+            raise AppError("pbi_busy")
+        job = {"id": f"{kind}-{stamp()}-{len(JOBS)}", "kind": kind,
+               "status": "running", "started": now_iso(),
+               "finished": None, "total": len(tasks), "items": []}
+        JOBS[job["id"]] = job
+        while len(JOBS) > 20:
+            JOBS.pop(min(JOBS, key=lambda k: JOBS[k]["started"]))
+
+    def run() -> None:
+        for task in tasks:
+            item = dict(task, ok=None, step="", error=None)
+            with _JOB_LOCK:
+                job["items"].append(item)
+            try:
+                item.update(worker(task, item))
+                item["ok"] = True
+            except (AppError, pbi.PbiError) as exc:
+                item["ok"] = False
+                item["error"] = {"code": exc.code, "params": exc.params}
+            except Exception as exc:  # noqa: BLE001 - shown in the UI
+                log.exception("%s %s failed", kind, task)
+                item["ok"] = False
+                item["error"] = {"code": "internal",
+                                 "params": {"detail": str(exc)}}
+            item["step"] = ""
+        # A publication makes the app out of date: read the apps again.
+        try:
+            refresh_apps(force=True)
+        except Exception:  # noqa: BLE001 - only a hint for the UI
+            log.exception("apps after %s", kind)
+        with _JOB_LOCK:
+            job["status"] = ("done" if all(i["ok"] for i in job["items"])
+                             else "partial" if any(i["ok"]
+                                                   for i in job["items"])
+                             else "error")
+            job["finished"] = now_iso()
+
+    threading.Thread(target=run, daemon=True).start()
+    return {"job": job["id"]}
+
+
+def _entry(reg: dict, rid: str, env: str) -> dict:
+    return reg["service"].setdefault(rid, {}).setdefault(env, {})
+
+
+def _workspace(env: str, entry: Optional[dict] = None,
+               chosen: str = "") -> tuple[str, str]:
+    """Workspace of a report copy: chosen > linked > environment default."""
+    if env not in pbi_envs():
+        raise AppError("pbi_no_workspace", env=env)
+    if chosen:
+        return FAB.resolve_workspace(chosen)
+    if entry and entry.get("workspace_id"):
+        return entry["workspace_id"], entry.get("workspace") or ""
+    if not ENVS[env].get("pbi_workspace"):
+        raise AppError("pbi_pick_workspace", env=env)
+    return FAB.resolve_workspace(ENVS[env]["pbi_workspace"])
+
+
+def _check_one(rid: str, env: str, item: Optional[dict] = None) -> dict:
+    """Read the published definition and find which version it is."""
+    with LOCK:
+        reg = load_registry()
+        rep = find_report(reg, rid)
+        entry = dict(_entry(reg, rid, env))
+        insts = dict(rep["instances"])
+        versions = list(reg["versions"].get(rid, []))
+    if not entry.get("report_id") or not entry.get("model_id"):
+        raise AppError("pbi_not_linked", report=rep["name"], env=env)
+    ws = entry["workspace_id"]
+    if item is not None:
+        item["step"] = "read"
+    model = FAB.get_definition(ws, "SemanticModel", entry["model_id"])
+    report = FAB.get_definition(ws, "Report", entry["report_id"])
+    remote = pbi.content_map(model, report, SERVER_RE)
+    remote_hash = pbi.content_hash(remote)
+
+    # Which version is it: compare with every local copy of the report.
+    found, diff = None, None
+    for env2, rel in insts.items():
+        if env2 not in ENVS or not ENVS[env2]["root"]:
+            continue
+        root = env_root(env2) / rel
+        if not root.is_dir():
+            continue
+        try:
+            cmap, chash = _local_content(root)
+        except (OSError, pbi.PbiError):
+            continue
+        digest, _ = project_hash(root)
+        ver = next((v["version"] for v in versions
+                    if v["hash"] == digest), None)
+        if chash == remote_hash and ver and found is None:
+            found = ver
+        if env2 == env and chash != remote_hash:
+            diff = pbi.diff_maps(cmap, remote)
+    pub = entry.get("published") or {}
+    if found is None and pub.get("hash") == remote_hash:
+        found = pub.get("version")
+    refresh = None
+    try:
+        refresh = FAB.last_refresh(ws, entry["model_id"])
+    except pbi.PbiError as exc:
+        refresh = {"status": "unknown", "error": exc.code}
+    check = {"date": now_iso(), "hash": remote_hash, "version": found,
+             "server": pbi.read_param(model, SERVER_RE), "diff": diff,
+             "refresh": refresh, "error": None}
+    with LOCK:
+        reg = load_registry()
+        for other in reg["service"].get(rid, {}).values():
+            if other.get("report_id") == entry["report_id"]:
+                other["check"] = check
+        save_registry(reg)
+    return {"version": found, "same": diff is None}
+
+
+def _publish_one(task: dict, item: dict) -> dict:
+    """Publish the copy of one environment to its workspace."""
+    rid, env = task["report"], task["env"]
+    with LOCK:
+        reg = load_registry()
+        rep = find_report(reg, rid)
+        path = _instance_path(rep, env)
+        digest, _ = project_hash(path)
+        ver = next((v for v in reg["versions"].get(rid, [])
+                    if v["hash"] == digest), None)
+        if ver is None:
+            raise AppError("source_not_versioned")
+        entry = dict(_entry(reg, rid, env))
+    item["step"] = "prepare"
+    if not entry.get("workspace_id"):
+        raise AppError("pbi_not_linked", report=rep["name"], env=env)
+    ws_id, ws_name = _workspace(env, entry)
+    model_files, report_files, cmap = pbi.local_snapshot(path, SERVER_RE)
+    pbips = sorted(path.glob("*.pbip"))
+    name = entry.get("name") or (pbips[0].stem if pbips else rep["name"])
+    model_id, report_id = entry.get("model_id"), entry.get("report_id")
+    refresh = bool(task.get("refresh"))
+
+    item["step"] = "model"
+    if model_id:
+        FAB.update_definition(ws_id, "SemanticModel", model_id,
+                              model_files, allow_purge=refresh)
+    else:
+        model_id = FAB.create(ws_id, "SemanticModel", name, model_files)
+    report_files = dict(report_files)
+    report_files["definition.pbir"] = pbi.report_pbir(model_id)
+    item["step"] = "report"
+    if report_id:
+        FAB.update_definition(ws_id, "Report", report_id, report_files)
+    else:
+        report_id = FAB.create(ws_id, "Report", name, report_files)
+
+    refreshed = None
+    if refresh:
+        item["step"] = "refresh"
+        try:
+            FAB.refresh(ws_id, model_id)
+            refreshed = "requested"
+        except pbi.PbiError as exc:
+            refreshed = {"code": exc.code, "params": exc.params}
+    with LOCK:
+        reg = load_registry()
+        e = _entry(reg, rid, env)
+        e.update({"workspace_id": ws_id, "workspace": ws_name,
+                  "model_id": model_id, "report_id": report_id,
+                  "name": name})
+        e["published"] = {"version": ver["version"],
+                          "hash": pbi.content_hash(cmap),
+                          "date": now_iso(), "seq": time.time(),
+                          "user": AUTH.status()["user"],
+                          "refresh": refreshed}
+        journal(reg, "pbi_published", rid, env, version=ver["version"],
+                workspace=ws_name, refresh=refreshed,
+                created=not entry.get("report_id"))
+        save_registry(reg)
+    # Read back what the service stored: proves the version by content.
+    item["step"] = "verify"
+    try:
+        chk = _check_one(rid, env)
+    except (AppError, pbi.PbiError) as exc:
+        chk = {"error": {"code": exc.code, "params": exc.params}}
+    return {"version": ver["version"], "refresh": refreshed,
+            "verify": chk, "workspace_id": ws_id, "workspace": ws_name}
+
+
+def _check_task(task: dict, item: dict) -> dict:
+    return _check_one(task["report"], task["env"], item)
+
+
+def act_pbi_login(body: dict) -> dict:
+    """Start the device code sign-in (stage "pbi": API consent)."""
+    stage = "pbi" if body.get("stage") == "pbi" else "fabric"
+    if stage == "pbi" and not AUTH.status()["signed_in"]:
+        raise pbi.PbiError("pbi_not_signed_in")
+    return AUTH.start_login(stage)
+
+
+def act_pbi_logout(body: dict) -> dict:
+    """Forget the stored sign-in."""
+    AUTH.logout()
+    return {}
+
+
+def act_pbi_status(body: dict) -> dict:
+    AUTH.probe_pbi()
+    return pbi_state()
+
+
+def act_pbi_apps(body: dict) -> dict:
+    """Read the apps again (after an app was updated in the service)."""
+    data = refresh_apps(force=bool(body.get("force")))
+    return {"date": data.get("date"), "error": data.get("error")}
+
+
+def act_pbi_items(body: dict) -> dict:
+    """Reports and models of an environment's workspace, for linking."""
+    env = body["env"]
+    with LOCK:
+        reg = load_registry()
+        rep = find_report(reg, body["report"])
+        entry = dict(_entry(reg, rep["id"], env))
+        # Another environment already bound to a report: suggest the same
+        # one (test and prod may update one report - one link).
+        bound = reg["service"].get(rep["id"], {})
+        sibling = next((x for e, x in bound.items()
+                        if e != env and x.get("report_id")), {})
+        try:
+            path = _instance_path(rep, env)
+            pbips = sorted(path.glob("*.pbip"))
+            names = [p.stem for p in pbips]
+            names += [p.name[:-len(".Report")] for p in path.iterdir()
+                      if p.name.lower().endswith(".report")]
+        except AppError:
+            names = []
+    names.append(rep["name"])
+    low = [n.lower() for n in names]
+    if env not in pbi_envs():
+        raise AppError("pbi_no_workspace", env=env)
+    spaces = [{"id": w["id"], "name": w.get("displayName", "")}
+              for w in FAB.workspaces()]
+    chosen = str(body.get("workspace_id") or "")
+    if not chosen and entry.get("workspace_id"):
+        chosen = entry["workspace_id"]
+    if not chosen and sibling.get("workspace_id"):
+        chosen = sibling["workspace_id"]
+    if not chosen and ENVS[env].get("pbi_workspace"):
+        chosen = FAB.resolve_workspace(ENVS[env]["pbi_workspace"])[0]
+    if not chosen:
+        # One workspace per report: the one named like the report.
+        hit = next((w for n in low for w in spaces
+                    if w["name"].strip().lower() == n), None)
+        chosen = hit["id"] if hit else ""
+    ws = next((w for w in spaces if w["id"] == chosen), None)
+    reports, models = [], []
+    if ws:
+        reports = [{"id": i["id"], "name": i.get("displayName", "")}
+                   for i in FAB.items(ws["id"], "Report")]
+        models = [{"id": i["id"], "name": i.get("displayName", "")}
+                  for i in FAB.items(ws["id"], "SemanticModel")]
+
+    def guess(items: list[dict]) -> Optional[str]:
+        for n in low:
+            hits = [i for i in items if i["name"].lower() == n]
+            if len(hits) == 1:
+                return hits[0]["id"]
+        return None
+
+    hint = {"report_id": None, "model_id": None, "env": None}
+    if ws and sibling.get("workspace_id") == ws["id"]:
+        hint = {"report_id": sibling.get("report_id"),
+                "model_id": sibling.get("model_id"),
+                "env": next(e for e, x in reg["service"][rep["id"]].items()
+                            if x is sibling)}
+    return {"workspace": ws,
+            "sibling": hint,
+            "workspaces": sorted(spaces, key=lambda w: w["name"].lower()),
+            "reports": sorted(reports, key=lambda i: i["name"].lower()),
+            "models": sorted(models, key=lambda i: i["name"].lower()),
+            "guess": {"report_id": guess(reports),
+                      "model_id": guess(models)},
+            "linked": {"report_id": entry.get("report_id"),
+                       "model_id": entry.get("model_id")},
+            "new_name": names[0] if names else rep["name"]}
+
+
+def act_pbi_link(body: dict) -> dict:
+    """Bind a report copy to existing service items (or to "create")."""
+    env = body["env"]
+    ws_id, ws_name = _workspace(env, None,
+                                str(body.get("workspace_id") or ""))
+    report_id = str(body.get("report_id") or "")
+    model_id = str(body.get("model_id") or "")
+    if bool(report_id) != bool(model_id):
+        raise AppError("pbi_link_pair")
+    for value in (report_id, model_id):
+        if value and not pbi.GUID_RE.match(value):
+            raise AppError("cfg_bad_guid", value=value)
+    with LOCK:
+        reg = load_registry()
+        rep = find_report(reg, body["report"])
+        e = _entry(reg, rep["id"], env)
+        e.update({"workspace_id": ws_id, "workspace": ws_name,
+                  "report_id": report_id or None,
+                  "model_id": model_id or None,
+                  "name": str(body.get("name") or "").strip() or None})
+        e.pop("check", None)
+        journal(reg, "pbi_linked", rep["id"], env, workspace=ws_name,
+                new=not report_id)
+        save_registry(reg)
+    return {}
+
+
+def act_pbi_unlink(body: dict) -> dict:
+    """Forget the service items of a report copy (nothing is deleted)."""
+    with LOCK:
+        reg = load_registry()
+        rep = find_report(reg, body["report"])
+        reg["service"].get(rep["id"], {}).pop(body["env"], None)
+        journal(reg, "pbi_unlinked", rep["id"], body["env"])
+        save_registry(reg)
+    return {}
+
+
+def _touches_prod(rid: str, env: str) -> bool:
+    """Publishing replaces what a production environment publishes."""
+    if ENVS[env]["prod"]:
+        return True
+    with LOCK:
+        entries = load_registry()["service"].get(rid, {})
+    target = (entries.get(env) or {}).get("report_id")
+    return bool(target) and any(
+        x.get("report_id") == target and ENVS.get(e, {}).get("prod")
+        for e, x in entries.items())
+
+
+def act_pbi_publish(body: dict) -> dict:
+    """Publish report copies: [{report, env}] -> background job."""
+    tasks = []
+    for t in body.get("tasks", []):
+        env = str(t.get("env", ""))
+        if env not in pbi_envs():
+            raise AppError("pbi_no_workspace", env=env)
+        prod = _touches_prod(str(t["report"]), env)
+        if prod and not body.get("confirm_prod"):
+            raise AppError("pbi_prod_confirm", env=env)
+        tasks.append({"report": str(t["report"]), "env": env,
+                      "refresh": bool(body.get("refresh"))})
+    if not tasks:
+        raise AppError("pbi_nothing")
+    AUTH.token()   # fail fast when not signed in
+    return _job_start("publish", tasks, _publish_one)
+
+
+def act_pbi_check(body: dict) -> dict:
+    """Compare published copies with the local versions."""
+    with LOCK:
+        reg = load_registry()
+        tasks = []
+        for rid, envs in reg["service"].items():
+            if body.get("report") and rid != body["report"]:
+                continue
+            for env, entry in envs.items():
+                if (env in pbi_envs() and entry.get("report_id")
+                        and (not body.get("env") or env == body["env"])):
+                    tasks.append({"report": rid, "env": env})
+    if not tasks:
+        raise AppError("pbi_nothing_linked")
+    AUTH.token()
+    return _job_start("check", tasks, _check_task)
+
+
+def act_pbi_job(body: dict) -> dict:
+    with _JOB_LOCK:
+        job = JOBS.get(str(body.get("job")))
+        if job is None:
+            raise AppError("pbi_job_not_found")
+        return dict(job, items=[dict(i) for i in job["items"]])
+
+
 ACTIONS = {
+    "pbi_login": act_pbi_login,
+    "pbi_logout": act_pbi_logout,
+    "pbi_status": act_pbi_status,
+    "pbi_items": act_pbi_items,
+    "pbi_link": act_pbi_link,
+    "pbi_unlink": act_pbi_unlink,
+    "pbi_publish": act_pbi_publish,
+    "pbi_check": act_pbi_check,
+    "pbi_job": act_pbi_job,
+    "pbi_apps": act_pbi_apps,
     "fix_version": act_fix_version,
     "rename": act_rename,
     "copy": act_copy,
@@ -2434,7 +3109,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"code": "not_found", "params": {}})
             return
         if not name.startswith(("nightly_", "get_config", "test_",
-                                "refresh_dwh", "compare_dwh")):
+                                "refresh_dwh", "compare_dwh", "pbi_")):
             _HASH_CACHE.clear()  # the action may change report folders
         try:
             size = int(self.headers.get("Content-Length") or 0)
@@ -2446,6 +3121,21 @@ class Handler(BaseHTTPRequestHandler):
             log.exception("action %s failed", name)
             self._send(500, {"code": "internal",
                              "params": {"detail": str(exc)}})
+
+
+def _warm_up() -> None:
+    """One-time hash migration, then the first state (network reads)."""
+    try:
+        with LOCK:
+            reg = load_registry()
+            if migrate_hashes(reg):
+                save_registry(reg)
+    except Exception:  # noqa: BLE001 - statuses still work, retried
+        log.exception("hash migration failed")
+    try:
+        build_state()
+    except Exception:  # noqa: BLE001 - the page will show the error
+        log.exception("warm-up failed")
 
 
 def main() -> None:
@@ -2468,8 +3158,8 @@ def main() -> None:
     threading.Thread(target=_dwh_watcher, daemon=True).start()
     threading.Thread(target=_nightly_watcher, daemon=True).start()
     # First read of network report folders takes a while: warm the cache
-    # before the page asks for it.
-    threading.Thread(target=build_state, daemon=True).start()
+    # before the page asks for it (after the one-time hash migration).
+    threading.Thread(target=_warm_up, daemon=True).start()
     log.info("started %s on %s", __version__, url)
     if "--no-browser" not in sys.argv:
         webbrowser.open(url)

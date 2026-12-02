@@ -1,0 +1,779 @@
+"""Power BI Service: sign-in, publishing of PBIP and published version.
+
+Python stdlib only. Sign-in is the OAuth device code flow of Microsoft
+Entra ID with a public client app registered by the user; the refresh
+token is kept encrypted with Windows DPAPI (only this Windows user on
+this computer can read it).
+
+Publishing uses the Fabric REST API item definitions (works for Power BI
+reports and semantic models, also in Pro workspaces): the files of the
+.SemanticModel and .Report folders are sent as base64 parts. An existing
+item is updated in place, so its id - and its place in the workspace
+app - is kept.
+
+The published version is found by content: getDefinition returns the
+files of the published items, they are normalised the same way as the
+local files (JSON canonical, line endings, server parameter and active
+page masked) and hashed.
+"""
+
+import base64
+import ctypes
+import hashlib
+import json
+import logging
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from ctypes import wintypes
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+log = logging.getLogger("report_manager.pbi")
+
+FABRIC = "https://api.fabric.microsoft.com/v1"
+PBI_REST = "https://api.powerbi.com/v1.0/myorg"
+LOGIN = "https://login.microsoftonline.com"
+FABRIC_SCOPES = ("https://api.fabric.microsoft.com/Item.ReadWrite.All "
+                 "https://api.fabric.microsoft.com/Workspace.Read.All")
+PBI_SCOPES = "https://analysis.windows.net/powerbi/api/Dataset.ReadWrite.All"
+APPS_SCOPES = "https://analysis.windows.net/powerbi/api/App.Read.All"
+# Power BI API scopes asked in the second sign-in step (one consent).
+PBI_CONSENT = (PBI_SCOPES, APPS_SCOPES)
+# Seconds after a consent during which "no consent" is a delay, not a no.
+CONSENT_SETTLE = 120
+SCOPES = {"fabric": FABRIC_SCOPES, "pbi": PBI_SCOPES, "apps": APPS_SCOPES}
+BASE_SCOPES = "openid profile offline_access"
+GUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+HTTP_TIMEOUT = 90
+LRO_TIMEOUT = 600
+SKIP_DIRS = (".pbi",)
+SKIP_FILES = (".platform",)
+
+
+class PbiError(Exception):
+    """Error of the Power BI side; code + params for the UI."""
+
+    def __init__(self, error_code: str, /, **params: Any) -> None:
+        super().__init__(f"{error_code} {params}")
+        self.code = error_code
+        self.params = params
+
+
+# ---------------------------------------------------------------- DPAPI
+
+class _Blob(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD),
+                ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+def _dpapi(data: bytes, protect: bool) -> bytes:
+    """Encrypt/decrypt with the current Windows user's DPAPI key."""
+    buf = ctypes.create_string_buffer(data, len(data))
+    inp = _Blob(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    out = _Blob()
+    crypt32 = ctypes.windll.crypt32
+    func = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
+    if not func(ctypes.byref(inp), None, None, None, None, 0,
+                ctypes.byref(out)):
+        raise OSError(ctypes.GetLastError(), "DPAPI failed")
+    try:
+        return ctypes.string_at(out.pbData, out.cbData)
+    finally:
+        ctypes.windll.kernel32.LocalFree(out.pbData)
+
+
+# ----------------------------------------------------------------- HTTP
+
+def _request(method: str, url: str, token: str = "",
+             body: Any = None, form: Optional[dict] = None,
+             retries: int = 5) -> tuple[int, dict, Any]:
+    """HTTP call; JSON in/out. Returns (status, headers, json-or-None).
+
+    429/503 are retried after Retry-After. Other 4xx/5xx raise PbiError.
+    """
+    data = None
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    if form is not None:
+        data = urllib.parse.urlencode(form).encode()
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    elif body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, data=data, method=method,
+                                     headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+                raw = resp.read()
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.status, hdrs, _parse(raw)
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            hdrs = {k.lower(): v for k, v in exc.headers.items()}
+            if exc.code in (429, 503) and attempt < retries:
+                time.sleep(_retry_after(hdrs, 5 * (attempt + 1)))
+                continue
+            payload = _parse(raw)
+            if form is not None:
+                # Token endpoint errors are handled by the caller.
+                return exc.code, hdrs, payload
+            raise PbiError("pbi_http", status=exc.code, url=_short(url),
+                           **_error_info(payload)) from exc
+        except urllib.error.URLError as exc:
+            if attempt < 2:
+                time.sleep(3)
+                continue
+            raise PbiError("pbi_network", url=_short(url),
+                           detail=str(exc.reason)) from exc
+    raise PbiError("pbi_network", url=_short(url), detail="retries")
+
+
+def _parse(raw: bytes) -> Any:
+    if not raw:
+        return None
+    try:
+        return json.loads(raw.decode("utf-8-sig"))
+    except ValueError:
+        return {"text": raw.decode("utf-8", "replace")[:500]}
+
+
+def _retry_after(hdrs: dict, default: float) -> float:
+    try:
+        return min(60.0, max(1.0, float(hdrs.get("retry-after", default))))
+    except ValueError:
+        return default
+
+
+def _short(url: str) -> str:
+    return url.split("?", 1)[0].replace(FABRIC, "").replace(PBI_REST, "")
+
+
+def _error_info(payload: Any) -> dict:
+    """errorCode/message from Fabric or Power BI error bodies."""
+    if not isinstance(payload, dict):
+        return {}
+    err = payload.get("error") if isinstance(payload.get("error"),
+                                             dict) else payload
+    info = {"error_code": str(err.get("errorCode") or err.get("code")
+                              or ""),
+            "message": str(err.get("message") or payload.get("text")
+                           or "")[:600]}
+    details = err.get("moreDetails") or err.get("details")
+    if isinstance(details, list) and details:
+        info["message"] += " | " + "; ".join(
+            str(d.get("message", "")) for d in details[:3]
+            if isinstance(d, dict))
+    return info
+
+
+# ----------------------------------------------------------------- auth
+
+class Auth:
+    """Device code sign-in and token cache for one app registration."""
+
+    def __init__(self, token_file: Path) -> None:
+        self.token_file = token_file
+        self.tenant = ""
+        self.client_id = ""
+        self.lock = threading.RLock()
+        self.access: dict[str, tuple[str, float]] = {}
+        self.refresh_token = ""
+        self.user = ""
+        self.pending: Optional[dict] = None   # device code in progress
+        self.last_error: Optional[dict] = None
+        # Consent per Power BI API audience ("pbi" refresh, "apps"
+        # reading apps): True / False; absent - not checked yet.
+        self.consent: dict[str, bool] = {}
+        # Microsoft needs a little while to store a just given consent:
+        # until then "no consent" answers are not believed.
+        self.consent_at = 0.0
+        self.on_consent: Optional[Any] = None   # called after consent
+        self._load()
+
+    # -- config / storage
+    def configure(self, tenant: str, client_id: str) -> None:
+        with self.lock:
+            tenant = tenant.strip() or "organizations"
+            if (tenant, client_id) != (self.tenant, self.client_id):
+                if self.client_id and self.client_id != client_id:
+                    self.logout()
+                self.tenant, self.client_id = tenant, client_id.strip()
+
+    @property
+    def configured(self) -> bool:
+        return bool(GUID_RE.match(self.client_id or ""))
+
+    def _load(self) -> None:
+        if not self.token_file.exists():
+            return
+        try:
+            data = json.loads(_dpapi(self.token_file.read_bytes(), False))
+            self.refresh_token = data.get("refresh_token", "")
+            self.user = data.get("user", "")
+            self._stored_client = data.get("client_id", "")
+        except (OSError, ValueError) as exc:
+            log.warning("token file unreadable: %s", exc)
+
+    def _save(self) -> None:
+        data = json.dumps({"refresh_token": self.refresh_token,
+                           "user": self.user,
+                           "client_id": self.client_id}).encode()
+        tmp = self.token_file.with_suffix(".tmp")
+        tmp.write_bytes(_dpapi(data, True))
+        tmp.replace(self.token_file)
+
+    def logout(self) -> None:
+        with self.lock:
+            self.access.clear()
+            self.refresh_token = ""
+            self.user = ""
+            self.pending = None
+            self.consent = {}
+            try:
+                self.token_file.unlink()
+            except FileNotFoundError:
+                pass
+
+    @property
+    def pbi_consent(self) -> Optional[bool]:
+        """All Power BI API consents: True, False if any missing, None."""
+        vals = [self.consent.get(a) for a in ("pbi", "apps")]
+        if False in vals:
+            return False
+        return True if all(vals) else None
+
+    def status(self) -> dict:
+        with self.lock:
+            pend = None
+            if self.pending and self.pending["expires"] > time.time():
+                pend = {k: self.pending[k] for k in
+                        ("user_code", "verification_uri", "expires",
+                         "stage")}
+            stored = getattr(self, "_stored_client", self.client_id)
+            return {"configured": self.configured,
+                    "signed_in": bool(self.refresh_token)
+                    and stored in ("", self.client_id),
+                    "user": self.user, "pending": pend,
+                    "pbi_consent": self.pbi_consent,
+                    "consent": dict(self.consent),
+                    "error": self.last_error}
+
+    # -- device code flow
+    def start_login(self, stage: str = "fabric") -> dict:
+        """Start a device code sign-in.
+
+        Stage "fabric" is the sign-in itself; stage "pbi" asks the
+        user's consent for the Power BI API (dataset refresh) - one
+        request can hold the scopes of only one API.
+        """
+        if not self.configured:
+            raise PbiError("pbi_not_configured")
+        scopes = FABRIC_SCOPES if stage == "fabric" else " ".join(
+            PBI_CONSENT)
+        url = f"{LOGIN}/{self.tenant}/oauth2/v2.0/devicecode"
+        status, _, data = _request("POST", url, form={
+            "client_id": self.client_id,
+            "scope": f"{scopes} {BASE_SCOPES}"})
+        if status != 200:
+            raise PbiError("pbi_login_failed", **_oauth_error(data))
+        with self.lock:
+            self.last_error = None
+            self.pending = {
+                "device_code": data["device_code"],
+                "user_code": data["user_code"],
+                "verification_uri": data.get(
+                    "verification_uri", "https://microsoft.com/devicelogin"),
+                "interval": int(data.get("interval", 5)),
+                "expires": time.time() + int(data.get("expires_in", 900)),
+                "stage": stage,
+            }
+            pend = dict(self.pending)
+        threading.Thread(target=self._poll, args=(pend,),
+                         daemon=True).start()
+        keys = ("user_code", "verification_uri", "expires")
+        return {k: pend[k] for k in keys}
+
+    def _poll(self, pend: dict) -> None:
+        url = f"{LOGIN}/{self.tenant}/oauth2/v2.0/token"
+        interval = pend["interval"]
+        while time.time() < pend["expires"]:
+            time.sleep(interval)
+            with self.lock:
+                if self.pending is None or \
+                        self.pending["device_code"] != pend["device_code"]:
+                    return
+            try:
+                status, _, data = _request("POST", url, form={
+                    "grant_type":
+                        "urn:ietf:params:oauth:grant-type:device_code",
+                    "client_id": self.client_id,
+                    "device_code": pend["device_code"]})
+            except PbiError as exc:
+                log.warning("device code poll: %s", exc)
+                continue
+            if status == 200:
+                with self.lock:
+                    stage = pend.get("stage", "fabric")
+                    self._take(data, stage)
+                    if stage == "fabric":
+                        self.user = _id_token_user(data.get("id_token",
+                                                            ""))
+                    self._stored_client = self.client_id
+                    self.pending = None
+                    self._save()
+                    if stage == "pbi":
+                        self.consent = {"pbi": True, "apps": True}
+                        self.consent_at = time.time()
+                        log.info("Power BI API consent given")
+                        if self.on_consent:
+                            self.on_consent()
+                        return
+                    log.info("signed in to Power BI as %s", self.user)
+                    # Still under the lock, so the UI never sees a gap
+                    # between the two codes.
+                    self._check_pbi_consent()
+                return
+            err = (data or {}).get("error", "")
+            if err == "authorization_pending":
+                continue
+            if err == "slow_down":
+                interval += 5
+                continue
+            with self.lock:
+                self.pending = None
+                self.last_error = _oauth_error(data)
+            log.warning("sign-in failed: %s", self.last_error)
+            return
+        with self.lock:
+            if self.pending and \
+                    self.pending["device_code"] == pend["device_code"]:
+                self.pending = None
+                self.last_error = {"error": "expired_token",
+                                   "description": ""}
+
+    def probe_pbi(self) -> None:
+        """Find out once whether the Power BI API consents are given."""
+        with self.lock:
+            if not self.refresh_token:
+                return
+            for aud in ("pbi", "apps"):
+                if aud in self.consent:
+                    continue
+                try:
+                    self.token(aud)
+                    self.consent[aud] = True
+                except PbiError as exc:
+                    log.warning("Power BI token (%s): %s", aud, exc)
+
+    def _check_pbi_consent(self) -> None:
+        """Get Power BI tokens; without consent start the second step."""
+        self.consent = {}
+        self.probe_pbi()
+        if self.pbi_consent is False:
+            try:
+                self.start_login("pbi")
+            except PbiError as exc2:
+                log.warning("consent sign-in: %s", exc2)
+
+    def _take(self, data: dict, audience: str) -> None:
+        self.access[audience] = (data["access_token"],
+                                 time.time() + int(data.get("expires_in",
+                                                            3600)) - 120)
+        if data.get("refresh_token"):
+            self.refresh_token = data["refresh_token"]
+
+    def token(self, audience: str = "fabric") -> str:
+        """Access token for "fabric", "pbi" or "apps"; refreshed."""
+        with self.lock:
+            cached = self.access.get(audience)
+            if cached and cached[1] > time.time():
+                return cached[0]
+            if not self.refresh_token:
+                raise PbiError("pbi_not_signed_in")
+            scopes = SCOPES[audience]
+            status, _, data = _request(
+                "POST", f"{LOGIN}/{self.tenant}/oauth2/v2.0/token",
+                form={"grant_type": "refresh_token",
+                      "client_id": self.client_id,
+                      "refresh_token": self.refresh_token,
+                      "scope": f"{scopes} {BASE_SCOPES}"})
+            if status != 200:
+                info = _oauth_error(data)
+                # AADSTS65001: no consent for this API - the sign-in
+                # itself is fine, keep it.
+                consent = ("AADSTS65001" in info["description"]
+                           or (data or {}).get("suberror")
+                           == "consent_required")
+                if consent:
+                    if time.time() - self.consent_at < CONSENT_SETTLE:
+                        raise PbiError("pbi_consent_settling", **info)
+                    self.consent[audience] = False
+                    raise PbiError("pbi_consent_required", **info)
+                if (data or {}).get("error") == "invalid_grant":
+                    self.logout()
+                    raise PbiError("pbi_not_signed_in", **info)
+                raise PbiError("pbi_token_failed", **info)
+            self._take(data, audience)
+            self._save()
+            return self.access[audience][0]
+
+
+def _oauth_error(data: Any) -> dict:
+    data = data if isinstance(data, dict) else {}
+    desc = str(data.get("error_description", ""))
+    return {"error": str(data.get("error", "")),
+            "description": desc.split("\r\n")[0][:400]}
+
+
+def _id_token_user(id_token: str) -> str:
+    try:
+        payload = id_token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload))
+        return str(claims.get("preferred_username") or claims.get("name")
+                   or "")
+    except (IndexError, ValueError):
+        return ""
+
+
+# --------------------------------------------------------------- Fabric
+
+class Fabric:
+    """Calls of the Fabric and Power BI REST APIs as the signed-in user."""
+
+    def __init__(self, auth: Auth) -> None:
+        self.auth = auth
+        self._ws_cache: dict[str, tuple[str, str]] = {}
+
+    def _call(self, method: str, path: str, body: Any = None,
+              audience: str = "fabric") -> tuple[int, dict, Any]:
+        base = FABRIC if audience == "fabric" else PBI_REST
+        return _request(method, base + path, self.auth.token(audience),
+                        body=body)
+
+    def _paged(self, path: str, key: str = "value") -> list[dict]:
+        out, url = [], path
+        while url:
+            _, _, data = self._call("GET", url)
+            out.extend((data or {}).get(key, []))
+            token = (data or {}).get("continuationToken")
+            if not token:
+                break
+            sep = "&" if "?" in path else "?"
+            url = f"{path}{sep}continuationToken=" + urllib.parse.quote(
+                token)
+        return out
+
+    def _lro(self, status: int, hdrs: dict, data: Any,
+             want_result: bool) -> Any:
+        """Wait for a long-running operation (202) and return its result."""
+        if status != 202:
+            return data
+        loc = hdrs.get("location", "")
+        op_id = hdrs.get("x-ms-operation-id", "")
+        op_url = f"{FABRIC}/operations/{op_id}" if op_id else loc
+        deadline = time.time() + LRO_TIMEOUT
+        time.sleep(_retry_after(hdrs, 2))
+        while time.time() < deadline:
+            _, h2, state = _request("GET", op_url, self.auth.token())
+            st = str((state or {}).get("status", ""))
+            if st == "Succeeded":
+                if not want_result:
+                    return state
+                _, _, res = _request("GET", op_url + "/result",
+                                     self.auth.token())
+                return res
+            if st in ("Failed", "Undefined"):
+                raise PbiError("pbi_operation_failed",
+                               **_error_info(state or {}))
+            time.sleep(_retry_after(h2, 3))
+        raise PbiError("pbi_operation_timeout")
+
+    # -- workspaces and items
+    def workspaces(self) -> list[dict]:
+        return self._paged("/workspaces")
+
+    def resolve_workspace(self, name_or_id: str) -> tuple[str, str]:
+        """(id, name) of a workspace given by name or GUID."""
+        key = name_or_id.strip()
+        if not key:
+            raise PbiError("pbi_no_workspace")
+        if key.lower() in self._ws_cache:
+            return self._ws_cache[key.lower()]
+        found = [w for w in self.workspaces()
+                 if w.get("id", "").lower() == key.lower()
+                 or w.get("displayName", "").strip().lower() == key.lower()]
+        if not found:
+            raise PbiError("pbi_workspace_not_found", workspace=key)
+        if len(found) > 1:
+            raise PbiError("pbi_workspace_ambiguous", workspace=key)
+        res = (found[0]["id"], found[0].get("displayName", key))
+        self._ws_cache[key.lower()] = res
+        return res
+
+    def items(self, ws: str, kind: str) -> list[dict]:
+        return self._paged(f"/workspaces/{ws}/items?type={kind}")
+
+    # -- definitions
+    def get_definition(self, ws: str, kind: str, item: str) -> dict:
+        """Definition files of an item: {path: bytes}."""
+        coll = "semanticModels" if kind == "SemanticModel" else "reports"
+        fmt = "?format=TMDL" if kind == "SemanticModel" else ""
+        status, hdrs, data = self._call(
+            "POST", f"/workspaces/{ws}/{coll}/{item}/getDefinition{fmt}")
+        data = self._lro(status, hdrs, data, True)
+        parts = ((data or {}).get("definition") or {}).get("parts", [])
+        return {p["path"]: base64.b64decode(p.get("payload", ""))
+                for p in parts}
+
+    def update_definition(self, ws: str, kind: str, item: str,
+                          parts: dict, allow_purge: bool = False) -> None:
+        coll = "semanticModels" if kind == "SemanticModel" else "reports"
+        body: dict = {"definition": {"parts": _encode(parts)}}
+        if kind == "SemanticModel" and allow_purge:
+            body["options"] = {"allowPurgeData": True}
+        status, hdrs, data = self._call(
+            "POST", f"/workspaces/{ws}/{coll}/{item}/updateDefinition",
+            body)
+        self._lro(status, hdrs, data, False)
+
+    def create(self, ws: str, kind: str, name: str, parts: dict) -> str:
+        """Create an item with a definition; returns its id."""
+        coll = "semanticModels" if kind == "SemanticModel" else "reports"
+        status, hdrs, data = self._call(
+            "POST", f"/workspaces/{ws}/{coll}",
+            {"displayName": name, "definition": {"parts": _encode(parts)}})
+        res = self._lro(status, hdrs, data, True)
+        if isinstance(res, dict) and res.get("id"):
+            return res["id"]
+        # Some operations return no body: find the new item by name.
+        for it in self.items(ws, kind):
+            if it.get("displayName") == name:
+                return it["id"]
+        raise PbiError("pbi_created_not_found", name=name)
+
+    # -- apps (Power BI REST, read only: an app cannot be updated by API)
+    def apps(self) -> list[dict]:
+        """Apps the user can see: one per workspace.
+
+        [{id, name, workspace_id, last_update, published_by}]. The
+        reports of an app are not read: that needs Report.Read.All.
+        """
+        _, _, data = self._call("GET", "/apps", audience="apps")
+        return [{"id": app.get("id"), "name": app.get("name", ""),
+                 "workspace_id": str(app.get("workspaceId") or "").lower(),
+                 "last_update": app.get("lastUpdate"),
+                 "published_by": app.get("publishedBy", "")}
+                for app in (data or {}).get("value") or []]
+
+    # -- data refresh (Power BI REST)
+    def refresh(self, ws: str, model: str) -> None:
+        self._call("POST", f"/groups/{ws}/datasets/{model}/refreshes",
+                   {"notifyOption": "MailOnFailure"}, audience="pbi")
+
+    def last_refresh(self, ws: str, model: str) -> Optional[dict]:
+        _, _, data = self._call(
+            "GET", f"/groups/{ws}/datasets/{model}/refreshes?$top=1",
+            audience="pbi")
+        rows = (data or {}).get("value") or []
+        if not rows:
+            return None
+        row = rows[0]
+        error = ""
+        if row.get("serviceExceptionJson"):
+            try:
+                exc = json.loads(row["serviceExceptionJson"])
+                error = str(exc.get("errorDescription")
+                            or exc.get("errorCode") or "")
+            except ValueError:
+                error = str(row["serviceExceptionJson"])[:300]
+        return {"status": row.get("status"), "start": row.get("startTime"),
+                "end": row.get("endTime"), "type": row.get("refreshType"),
+                "error": error[:400]}
+
+
+def _encode(parts: dict) -> list[dict]:
+    return [{"path": path, "payload": base64.b64encode(data).decode(),
+             "payloadType": "InlineBase64"}
+            for path, data in sorted(parts.items())]
+
+
+# ------------------------------------------------------ local projects
+
+def project_items(root: Path) -> tuple[Path, Path]:
+    """The .SemanticModel and .Report folders of a PBIP project."""
+    models = sorted(p for p in root.iterdir()
+                    if p.is_dir() and p.name.lower().endswith(
+                        ".semanticmodel"))
+    reports = sorted(p for p in root.iterdir()
+                     if p.is_dir() and p.name.lower().endswith(".report"))
+    if len(models) != 1 or len(reports) != 1:
+        raise PbiError("pbi_project_layout", path=str(root),
+                       models=len(models), reports=len(reports))
+    return models[0], reports[0]
+
+
+def item_files(folder: Path) -> dict[str, bytes]:
+    """Definition files of one item folder (Desktop-local files skipped)."""
+    out = {}
+    for path in sorted(folder.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(folder)
+        if rel.parts[0] in SKIP_DIRS or rel.name in SKIP_FILES:
+            continue
+        out[rel.as_posix()] = path.read_bytes()
+    return out
+
+
+def report_pbir(model_id: str) -> bytes:
+    """definition.pbir bound to a semantic model in the workspace."""
+    return json.dumps({
+        "$schema": "https://developer.microsoft.com/json-schemas/fabric/"
+                   "item/report/definitionProperties/2.0.0/schema.json",
+        "version": "4.0",
+        "datasetReference": {"byConnection": {
+            "connectionString": f"semanticmodelid={model_id}"}},
+    }, indent=2).encode()
+
+
+# ---------------------------------------------------- content compare
+
+def _canon_json(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _canon_json(v) for k, v in obj.items()
+                if k != "activePageName"}
+    if isinstance(obj, list):
+        return [_canon_json(v) for v in obj]
+    return obj
+
+
+def normalize(path: str, data: bytes, server_re: re.Pattern) -> bytes:
+    """Content without formatting noise and environment values."""
+    low = path.lower()
+    if low.endswith((".json", ".pbism", ".pbir")):
+        try:
+            obj = json.loads(data.decode("utf-8-sig"))
+            return json.dumps(_canon_json(obj), sort_keys=True,
+                              ensure_ascii=False,
+                              separators=(",", ":")).encode()
+        except ValueError:
+            pass
+    if low.endswith((".tmdl", ".json", ".m", ".dax", ".txt")):
+        text = data.decode("utf-8-sig", errors="surrogateescape")
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if low.endswith("expressions.tmdl"):
+            text = server_re.sub(r"\1<server>\3", text)
+        lines = [ln.rstrip() for ln in text.split("\n")]
+        while lines and not lines[-1]:
+            lines.pop()
+        return "\n".join(lines).encode("utf-8", errors="surrogateescape")
+    return data
+
+
+def _registered_resources(report: dict) -> Optional[set]:
+    """Lower-case StaticResources paths that report.json registers.
+
+    None when report.json cannot be read: then nothing is skipped.
+    """
+    raw = report.get("definition/report.json")
+    if raw is None:
+        return None
+    try:
+        doc = json.loads(raw.decode("utf-8-sig"))
+        out = set()
+        for pkg in doc.get("resourcePackages") or []:
+            for it in pkg.get("items") or []:
+                if it.get("path"):
+                    out.add(f"staticresources/{pkg.get('name', '')}/"
+                            f"{it['path']}".lower())
+        return out
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def content_map(model: dict, report: dict,
+                server_re: re.Pattern) -> dict[str, str]:
+    """{"model/<path>" | "report/<path>": sha256} of comparable files.
+
+    The report binding (definition.pbir) and .platform differ by design
+    between a local folder and the service and are not compared. Nor
+    are the model diagram layout and images the report does not
+    register: the service drops both on publish.
+    """
+    used = _registered_resources(report)
+    out = {}
+    for prefix, files in (("model", model), ("report", report)):
+        for path, data in files.items():
+            name = path.rsplit("/", 1)[-1]
+            low = path.lower()
+            if name in SKIP_FILES or (prefix == "report"
+                                      and path == "definition.pbir"):
+                continue
+            if path.split("/", 1)[0] in SKIP_DIRS:
+                continue
+            if prefix == "model" and low == "diagramlayout.json":
+                continue
+            if (prefix == "report" and used is not None
+                    and low.startswith("staticresources/")
+                    and low not in used):
+                continue
+            out[f"{prefix}/{path.lower()}"] = hashlib.sha256(
+                normalize(path, data, server_re)).hexdigest()
+    return out
+
+
+def content_hash(cmap: dict[str, str]) -> str:
+    sha = hashlib.sha256()
+    for key in sorted(cmap):
+        sha.update(key.encode() + b"\0" + cmap[key].encode() + b"\n")
+    return sha.hexdigest()
+
+
+def diff_maps(local: dict[str, str], remote: dict[str, str],
+              limit: int = 12) -> dict:
+    """What differs between two content maps (for the UI)."""
+    only_l = sorted(set(local) - set(remote))
+    only_r = sorted(set(remote) - set(local))
+    differ = sorted(k for k in set(local) & set(remote)
+                    if local[k] != remote[k])
+    return {"only_local": only_l[:limit], "only_service": only_r[:limit],
+            "differ": differ[:limit],
+            "counts": [len(only_l), len(only_r), len(differ)]}
+
+
+def read_param(files: dict, server_re: re.Pattern) -> Optional[str]:
+    """Server parameter value in a model's expressions.tmdl."""
+    for path, data in files.items():
+        if path.lower().endswith("expressions.tmdl"):
+            m = server_re.search(data.decode("utf-8-sig", "replace"))
+            if m:
+                return m.group(2)
+    return None
+
+
+def local_snapshot(root: Path, server_re: re.Pattern
+                   ) -> tuple[dict, dict, dict]:
+    """(model files, report files, content map) of a local project."""
+    model_dir, report_dir = project_items(root)
+    model, report = item_files(model_dir), item_files(report_dir)
+    return model, report, content_map(model, report, server_re)
+
+
+def with_retry(func: Callable[[], Any], tries: int = 2) -> Any:
+    """Run once more on a transient network error."""
+    for attempt in range(tries):
+        try:
+            return func()
+        except PbiError as exc:
+            if exc.code != "pbi_network" or attempt == tries - 1:
+                raise
+            time.sleep(5)
+    return None

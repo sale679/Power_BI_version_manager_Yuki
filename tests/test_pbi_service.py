@@ -1,0 +1,361 @@
+"""Publishing to Power BI Service against a fake Fabric API (no network)."""
+
+import json
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from datetime import timedelta
+import uuid
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import pbi_service as pbi  # noqa: E402
+import report_manager as rm  # noqa: E402
+from test_report_manager import make_project  # noqa: E402
+
+
+class FakeFabric:
+    """Workspace in memory; stores definitions like the service would.
+
+    Files come back re-formatted (indent, CRLF, .platform added) to prove
+    that the comparison is by content, not by bytes.
+    """
+
+    def __init__(self) -> None:
+        self.items_by_id: dict[str, dict] = {}
+        self.calls: list[tuple] = []
+        self.refreshed: list[str] = []
+
+    SPACES = {"ws-1": "BI Test", "ws-2": "Sales", "ws-3": "Yuki"}
+
+    def workspaces(self) -> list[dict]:
+        return [{"id": k, "displayName": v} for k, v in self.SPACES.items()]
+
+    def resolve_workspace(self, name: str) -> tuple[str, str]:
+        for k, v in self.SPACES.items():
+            if name in (k, v):
+                return k, v
+        raise pbi.PbiError("pbi_workspace_not_found", workspace=name)
+
+    def items(self, ws: str, kind: str) -> list[dict]:
+        return [{"id": i, "displayName": it["name"]}
+                for i, it in self.items_by_id.items()
+                if it["kind"] == kind and it["ws"] == ws]
+
+    def _store(self, parts: dict) -> dict:
+        out = {}
+        for path, data in parts.items():
+            if path.endswith(".json"):
+                data = json.dumps(json.loads(data.decode("utf-8-sig")),
+                                  indent=4).encode()
+            elif path.endswith(".tmdl"):
+                data = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+            out[path] = data
+        out[".platform"] = b"{}"
+        return out
+
+    def create(self, ws: str, kind: str, name: str, parts: dict) -> str:
+        item = str(uuid.uuid4())
+        self.items_by_id[item] = {"kind": kind, "name": name, "ws": ws,
+                                  "parts": self._store(parts)}
+        self.calls.append(("create", kind))
+        return item
+
+    def update_definition(self, ws: str, kind: str, item: str,
+                          parts: dict, allow_purge: bool = False) -> None:
+        self.items_by_id[item]["parts"] = self._store(parts)
+        self.calls.append(("update", kind, allow_purge))
+
+    def get_definition(self, ws: str, kind: str, item: str) -> dict:
+        return dict(self.items_by_id[item]["parts"])
+
+    def refresh(self, ws: str, model: str) -> None:
+        self.refreshed.append(model)
+
+    def last_refresh(self, ws: str, model: str) -> dict:
+        return {"status": "Completed", "end": "2026-11-29T10:00:00Z"}
+
+
+class FakeAuth:
+    def token(self, audience: str = "fabric") -> str:
+        return "t"
+
+    def status(self) -> dict:
+        return {"configured": True, "signed_in": True, "user": "u@x",
+                "pending": None, "error": None}
+
+
+class PbiServiceTest(unittest.TestCase):
+    """Link, publish, verify and compare versions."""
+
+    def setUp(self) -> None:
+        self.base = Path(tempfile.mkdtemp(prefix="rm_pbi_"))
+        self.roots = {c: self.base / c for c in ("dev", "prod")}
+        for path in self.roots.values():
+            path.mkdir()
+        rm.REGISTRY_FILE = self.base / "registry.json"
+        rm.apply_config({
+            "server_param": "Server",
+            "archive_root": str(self.base / "archive"),
+            "envs": [
+                {"code": "DEV", "title": "Dev",
+                 "root": str(self.roots["dev"]), "server": "dev",
+                 "pbi_workspace": "BI Test"},
+                {"code": "PROD", "title": "Prod",
+                 "root": str(self.roots["prod"]), "server": "prodsrv",
+                 "prod": True, "pbi_workspace": "BI"},
+            ],
+        })
+        make_project(self.roots["dev"] / "Sales" / "pbip", "Sales")
+        rm.write_json(rm.REGISTRY_FILE, {"reports": [
+            {"id": "sales", "name": "Sales",
+             "instances": {"DEV": "Sales\\pbip"}}]})
+        rm.act_fix_version({"report": "sales", "env": "DEV",
+                            "version": "1.0"})
+        self.fab = FakeFabric()
+        self._orig = (rm.FAB, rm.AUTH)
+        rm.FAB, rm.AUTH = self.fab, FakeAuth()
+        rm.JOBS.clear()
+
+    def tearDown(self) -> None:
+        rm.FAB, rm.AUTH = self._orig
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def wait(self, res: dict) -> dict:
+        for _ in range(200):
+            job = rm.act_pbi_job({"job": res["job"]})
+            if job["status"] != "running":
+                return job
+            time.sleep(0.02)
+        self.fail("job did not finish")
+
+    def svc(self, env: str = "DEV") -> dict:
+        return rm.build_state()["reports"][0]["service"][env]
+
+    def publish(self, env: str = "DEV", **extra: object) -> dict:
+        body = {"tasks": [{"report": "sales", "env": env}], **extra}
+        return self.wait(rm.act_pbi_publish(body))
+
+    def test_new_report_created_and_verified(self) -> None:
+        rm.act_pbi_link({"report": "sales", "env": "DEV", "name": "Sales"})
+        job = self.publish(refresh=True)
+        self.assertEqual(job["status"], "done", job)
+        item = job["items"][0]
+        self.assertEqual(item["version"], "1.0")
+        self.assertTrue(item["verify"]["same"])
+        self.assertEqual(self.fab.calls[0], ("create", "SemanticModel"))
+        self.assertEqual(len(self.fab.refreshed), 1)
+        svc = self.svc()
+        self.assertTrue(svc["linked"])
+        self.assertTrue(svc["local_same"])
+        self.assertEqual(svc["check"]["version"], "1.0")
+        self.assertEqual(svc["check"]["server"], "dev")
+        # The report is bound to the model by id, not by folder path.
+        rep = self.fab.items_by_id[svc["report_id"]]["parts"]
+        self.assertIn(b"semanticmodelid=", rep["definition.pbir"])
+        self.assertNotIn(".pbi/cache.abf",
+                         json.dumps(list(rep)))
+
+    def test_update_keeps_ids_and_detects_old_version(self) -> None:
+        rm.act_pbi_link({"report": "sales", "env": "DEV", "name": "Sales"})
+        self.publish()
+        ids = (self.svc()["report_id"], self.svc()["check"]["hash"])
+        src = self.roots["dev"] / "Sales" / "pbip Sales v1.0"
+        (src / "Sales.Report" / "definition" / "report.json").write_text(
+            '{"x": 1}', "utf-8")
+        rm.act_fix_version({"report": "sales", "env": "DEV",
+                            "version": "1.1"})
+        self.wait(rm.act_pbi_check({"env": "DEV"}))
+        svc = self.svc()
+        self.assertFalse(svc["local_same"])
+        # The 1.0 folder is gone; the own publication record names it.
+        self.assertEqual(svc["check"]["version"], "1.0")
+        self.assertEqual(svc["check"]["diff"]["differ"],
+                         ["report/definition/report.json"])
+        job = self.publish()
+        self.assertEqual(job["status"], "done", job)
+        svc = self.svc()
+        self.assertEqual(svc["report_id"], ids[0])
+        self.assertNotEqual(svc["check"]["hash"], ids[1])
+        self.assertTrue(svc["local_same"])
+        self.assertIn(("update", "Report", False), self.fab.calls)
+
+    def test_link_to_existing_items(self) -> None:
+        model = self.fab.create("ws-1", "SemanticModel", "Sales", {})
+        report = self.fab.create("ws-1", "Report", "Sales", {})
+        found = rm.act_pbi_items({"report": "sales", "env": "DEV"})
+        self.assertEqual(found["guess"], {"report_id": report,
+                                          "model_id": model})
+        rm.act_pbi_link({"report": "sales", "env": "DEV",
+                         "report_id": report, "model_id": model})
+        self.publish()
+        self.assertEqual(self.fab.calls[-2:],
+                         [("update", "SemanticModel", False),
+                          ("update", "Report", False)])
+
+    def test_workspace_per_report(self) -> None:
+        # No default workspace: each report has its own, named like it.
+        rm.ENVS["DEV"]["pbi_workspace"] = ""
+        with self.assertRaises(rm.AppError) as ctx:
+            rm.act_pbi_link({"report": "sales", "env": "DEV"})
+        self.assertEqual(ctx.exception.code, "pbi_pick_workspace")
+        found = rm.act_pbi_items({"report": "sales", "env": "DEV"})
+        self.assertEqual(found["workspace"]["name"], "Sales")
+        self.assertEqual(len(found["workspaces"]), 3)
+        rm.act_pbi_link({"report": "sales", "env": "DEV",
+                         "workspace_id": "ws-2", "name": "Sales"})
+        job = self.publish()
+        self.assertEqual(job["status"], "done", job)
+        svc = self.svc()
+        self.assertEqual((svc["workspace_id"], svc["workspace"]),
+                         ("ws-2", "Sales"))
+        # A workspace picked by hand wins over the guess.
+        other = rm.act_pbi_items({"report": "sales", "env": "DEV",
+                                  "workspace_id": "ws-3"})
+        self.assertEqual(other["workspace"]["name"], "Yuki")
+        self.assertEqual(other["reports"], [])
+
+    def test_test_and_prod_share_one_report(self) -> None:
+        rm.act_copy({"report": "sales", "from": "DEV",
+                     "targets": ["PROD"]})
+        rm.act_pbi_link({"report": "sales", "env": "DEV",
+                         "workspace_id": "ws-2", "name": "Sales"})
+        self.publish()
+        dev = self.svc("DEV")
+        found = rm.act_pbi_items({"report": "sales", "env": "PROD"})
+        self.assertEqual(found["workspace"]["id"], "ws-2")
+        self.assertEqual(found["sibling"]["report_id"], dev["report_id"])
+        rm.act_pbi_link({"report": "sales", "env": "PROD",
+                         "workspace_id": "ws-2",
+                         "report_id": dev["report_id"],
+                         "model_id": found["sibling"]["model_id"]})
+        # The report is shared with prod: publishing from DEV needs the
+        # production confirmation too.
+        with self.assertRaises(rm.AppError) as ctx:
+            rm.act_pbi_publish({"tasks": [{"report": "sales",
+                                           "env": "DEV"}]})
+        self.assertEqual(ctx.exception.code, "pbi_prod_confirm")
+        job = self.publish("PROD", confirm_prod=True)
+        self.assertEqual(job["status"], "done", job)
+        state = rm.build_state()["reports"][0]["service"]
+        self.assertEqual(state["PROD"]["source"], "PROD")
+        self.assertTrue(state["PROD"]["local_same"])
+        self.assertEqual(state["DEV"]["source"], "PROD")
+        # Same content, other server: not "same" for the dev copy.
+        self.assertFalse(state["DEV"]["local_same"])
+        self.assertEqual(state["DEV"]["check"]["server"], "prodsrv")
+        self.publish("DEV", confirm_prod=True)
+        state = rm.build_state()["reports"][0]["service"]
+        self.assertEqual(state["PROD"]["source"], "DEV")
+        self.assertFalse(state["PROD"]["local_same"])
+        self.assertTrue(state["DEV"]["local_same"])
+        self.assertEqual(len([i for i in self.fab.items_by_id.values()
+                              if i["kind"] == "Report"]), 1)
+
+    def test_refusals(self) -> None:
+        with self.assertRaises(rm.AppError) as ctx:
+            rm.act_pbi_publish({"tasks": [{"report": "sales",
+                                           "env": "PROD"}]})
+        self.assertEqual(ctx.exception.code, "pbi_prod_confirm")
+        with self.assertRaises(rm.AppError) as ctx:
+            rm.act_pbi_link({"report": "sales", "env": "DEV",
+                             "report_id": str(uuid.uuid4())})
+        self.assertEqual(ctx.exception.code, "pbi_link_pair")
+        # Unversioned edits are not published.
+        src = self.roots["dev"] / "Sales" / "pbip Sales v1.0"
+        (src / "Sales.Report" / "definition" / "report.json").write_text(
+            '{"y": 2}', "utf-8")
+        rm.act_pbi_link({"report": "sales", "env": "DEV", "name": "Sales"})
+        job = self.publish()
+        self.assertEqual(job["items"][0]["error"]["code"],
+                         "source_not_versioned")
+
+    def test_validate_config_powerbi(self) -> None:
+        cfg = rm.validate_config({
+            "envs": [{"code": "DEV", "title": "Dev", "root": "C:\\x",
+                      "pbi_workspace": " BI ",
+                      "pbi_app_url": "https://app.powerbi.com/x"}],
+            "powerbi": {"client_id": "00000000-0000-0000-0000-00000000000a"},
+        })
+        self.assertEqual(cfg["envs"][0]["pbi_workspace"], "BI")
+        with self.assertRaises(rm.AppError):
+            rm.validate_config({"envs": [{"code": "D", "title": "D"}],
+                                "powerbi": {"client_id": "abc"}})
+
+
+class NormalizeTest(unittest.TestCase):
+    def test_json_and_text_noise(self) -> None:
+        srv = rm.SERVER_RE
+        a = pbi.normalize("pages.json",
+                          b'{"b":1,"activePageName":"p1","a":[1]}', srv)
+        b = pbi.normalize("pages.json",
+                          b'{\r\n  "a": [1],\r\n  "b": 1,\r\n'
+                          b'  "activePageName": "p2"\r\n}', srv)
+        self.assertEqual(a, b)
+        t1 = pbi.normalize("t.tmdl", b"table x\r\n  col  \r\n\r\n", srv)
+        t2 = pbi.normalize("t.tmdl", b"\xef\xbb\xbftable x\n  col\n", srv)
+        self.assertEqual(t1, t2)
+
+    def test_service_dropped_files_not_compared(self) -> None:
+        # The service keeps neither the model diagram layout nor images
+        # the report does not register: a folder with them still matches.
+        rep_json = json.dumps({"resourcePackages": [{
+            "name": "RegisteredResources",
+            "items": [{"name": "logo.png", "path": "logo.png"}]}]}).encode()
+        service_model = {"definition.pbism": b"{}"}
+        service_report = {
+            "definition/report.json": rep_json,
+            "StaticResources/RegisteredResources/logo.png": b"img"}
+        local_model = dict(service_model, **{"diagramLayout.json": b"{}"})
+        local_report = dict(service_report, **{
+            "StaticResources/RegisteredResources/old_123.jpg": b"x"})
+        srv = rm.SERVER_RE
+        self.assertEqual(
+            pbi.content_map(local_model, local_report, srv),
+            pbi.content_map(service_model, service_report, srv))
+        # A registered image that is missing is still a difference.
+        no_logo = {"definition/report.json": rep_json}
+        self.assertNotEqual(
+            pbi.content_map(service_model, no_logo, srv),
+            pbi.content_map(service_model, service_report, srv))
+
+
+class AppTargetsTest(unittest.TestCase):
+    """App is stale when published into after its last update."""
+
+    def _app(self, last_update: str, reports: tuple = ("r1",),
+             ws: str = "") -> object:
+        entries = {
+            "TEST": {"report_id": "R1",
+                        "published": {"date": "2026-11-29T16:00:00"}},
+            "PROD": {"report_id": "R1",
+                     "published": {"date": "2026-11-29T15:00:00"}},
+        }
+        reg = {"service_apps": {"apps": [{
+            "id": "A", "name": "Yuki BI", "workspace_id": ws,
+            "last_update": last_update, "reports": list(reports)}]}}
+        out = {e: {"report_id": "R1", "workspace_id": "W"}
+               for e in entries}
+        rm._app_targets(reg, entries, out)
+        return out["PROD"].get("app")
+
+    def test_stale_by_latest_publication_of_shared_report(self) -> None:
+        # Naive publication stamps are local time, the app's are UTC.
+        pub = rm._utc("2026-11-29T16:00:00")
+        before = (pub - timedelta(minutes=30)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+        after = (pub + timedelta(minutes=30)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+        self.assertTrue(self._app(before)["stale"])
+        self.assertFalse(self._app(after)["stale"])
+
+    def test_found_by_workspace_or_absent(self) -> None:
+        app = self._app("2026-11-29T00:00:00Z", (), "w")
+        self.assertIs(app["in_app"], False)
+        self.assertIsNone(self._app("2026-11-29T00:00:00Z", (), "x"))
+
+
+if __name__ == "__main__":
+    unittest.main()

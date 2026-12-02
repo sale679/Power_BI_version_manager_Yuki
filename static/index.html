@@ -154,7 +154,25 @@ h1 { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: -.01em; }
 .ractions { display: flex; gap: 6px; flex-wrap: wrap; }
 
 .cell { padding: 10px 14px 12px; border-bottom: 1px solid var(--line); border-left: 1px solid var(--line); }
-.inst { border-radius: 12px; padding: 10px 11px; background: var(--panel-2); height: 100%; }
+.inst { border-radius: 12px; padding: 10px 11px; background: var(--panel-2); height: 100%; position: relative; }
+/* Power BI Service mark in the card corner: published here and how it is */
+.pbidot { position: absolute; top: 12px; right: 12px; width: 12px; height: 12px; border-radius: 50%; cursor: help; }
+.pbidot.d-ok { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent); }
+.pbidot.d-chg { background: var(--chg); box-shadow: 0 0 0 3px color-mix(in srgb, var(--chg) 22%, transparent); }
+.pbidot.d-app { background: #eab308; box-shadow: 0 0 0 3px color-mix(in srgb, #eab308 25%, transparent); }
+.pbidot.d-bad { background: var(--bad); box-shadow: 0 0 0 3px color-mix(in srgb, var(--bad) 22%, transparent); }
+.svcline { font-size: 12px; margin-top: 7px; padding-top: 7px; border-top: 1px dashed var(--line); color: var(--muted); }
+.svcline b { color: var(--text); }
+.svcline .sv-ok { color: var(--ok); font-weight: 600; } .svcline .sv-old { color: var(--old); font-weight: 600; }
+.svcline .sv-chg { color: var(--chg); font-weight: 600; } .svcline .sv-bad { color: var(--bad); font-weight: 600; }
+.svcline .tools { margin-top: 5px; }
+.devcode { font: 700 30px Consolas, monospace; letter-spacing: 4px; text-align: center; padding: 14px; border: 1px dashed var(--line); border-radius: 12px; margin: 10px 0; user-select: all; }
+.jobrow { display: flex; gap: 10px; align-items: flex-start; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+.jobrow .st { width: 18px; flex: none; text-align: center; }
+.dwh.pbichip .ago { width: 104px; }
+.pbitable { display: grid; grid-template-columns: 200px 130px 1fr; gap: 8px 12px; align-items: center; }
+.pbitable .hd { font-size: 12px; color: var(--muted); }
+@media (max-width: 760px) { .pbitable { grid-template-columns: 1fr; } }
 .inst.st-ok { background: var(--ok-bg); }
 .inst.st-old { background: var(--old-bg); }
 .inst.st-changed { background: var(--chg-bg); }
@@ -467,6 +485,33 @@ const ERR = {
   code_detached: "Репозиторий не на ветке (detached HEAD) — переключитесь на ветку вручную.",
   code_unknown_files: p => `Эти файлы уже не изменены — обновите окно: ${(p.files || []).join(", ")}`,
   code_target_dirty: p => `На сервере есть незакоммиченные правки (${p.count}) — pull отменён, чтобы их не потерять:\n${(p.files || []).join("\n")}`,
+  cfg_bad_guid: p => `«${p.value}» — это не GUID (вид 00000000-0000-0000-0000-000000000000).`,
+  pbi_not_configured: "Не указан Client ID приложения Power BI — Настройки → Power BI Service.",
+  pbi_not_signed_in: p => "Нужно войти в Power BI — кнопка «Power BI» вверху." + (p.description ? `\n${p.description}` : ""),
+  pbi_login_failed: p => `Вход не начался: ${p.error} ${p.description || ""}` + (/AADSTS7000218|public client/i.test(p.description || "") ? "\nВ регистрации приложения включите «Allow public client flows» (Authentication)." : ""),
+  pbi_consent_settling: "Доступ только что выдан, Microsoft его ещё записывает — повторите через минуту.",
+  pbi_consent_required: "Нет доступа к обновлению данных в Power BI. Значок «Power BI» вверху → «Дать доступ» → введите код и нажмите «Принять». Вход сохранён.",
+  pbi_token_failed: p => `Не удалось получить доступ к Power BI: ${p.error} ${p.description || ""}` + (/AADSTS65001|consent/i.test(p.description || "") ? "\nНе выдано согласие на разрешения — в регистрации приложения нажмите «Grant admin consent»." : ""),
+  pbi_http: p => `Power BI ответил ${p.status} на ${p.url}: ${p.error_code || ""} ${p.message || ""}` +
+    (p.status === 401 ? "\nВойдите заново." : "") +
+    (p.status === 403 ? "\nНет прав: нужна роль «Участник» (Contributor) или выше в рабочей области и разрешения приложения." : "") +
+    (/PurgeData|purge/i.test(p.message || "") ? "\nИзменения в модели требуют очистки данных — включите «Обновить данные после публикации»." : ""),
+  pbi_network: p => `Нет связи с Power BI (${p.url}): ${p.detail}`,
+  pbi_operation_failed: p => `Операция в Power BI завершилась ошибкой: ${p.error_code || ""} ${p.message || ""}`,
+  pbi_operation_timeout: "Power BI не ответил за 10 минут — проверьте результат кнопкой «Сверить».",
+  pbi_no_workspace: p => `У среды ${p.env || ""} не указана рабочая область Power BI (Настройки).`,
+  pbi_workspace_not_found: p => `Рабочая область «${p.workspace}» не найдена или у вас нет к ней доступа.`,
+  pbi_workspace_ambiguous: p => `Рабочих областей с именем «${p.workspace}» несколько — укажите её ID.`,
+  pbi_created_not_found: p => `Отчёт «${p.name}» создан, но не найден в рабочей области.`,
+  pbi_project_layout: p => `В папке должно быть ровно по одной папке .SemanticModel и .Report (найдено ${p.models} и ${p.reports}): ${p.path}`,
+  pbi_pick_workspace: p => `У среды ${p.env} нет рабочей области по умолчанию — выберите её для отчёта в «Привязать…».`,
+  pbi_busy: "Уже идёт публикация или сверка — дождитесь окончания.",
+  pbi_prod_confirm: p => `Публикация в рабочий прод (${p.env}) — нужна галочка подтверждения.`,
+  pbi_nothing: "Ничего не выбрано.",
+  pbi_nothing_linked: "Нет отчётов, привязанных к Power BI Service.",
+  pbi_not_linked: p => `«${p.report}» в ${p.env} не привязан к отчёту в Service.`,
+  pbi_link_pair: "Выберите и отчёт, и модель — или «создать новый» в обоих.",
+  pbi_job_not_found: "Задание не найдено (приложение перезапускалось?).",
   nightly_not_configured: "Не указан скрипт перезапуска (config.json → nightly.script).",
   nightly_running: "Прогон уже идёт — дождитесь окончания.",
   nightly_no_steps: "Не выбраны шаги.",
@@ -585,7 +630,10 @@ function render() {
       <div class="srv">${e.server ? `сервер: ${esc(e.server)} · ` : ""}${e.configured
         ? `<button class="link" data-act="openroot" data-key="${esc(e.code)}">папка</button>${net ? ` · <button class="link" data-act="openroot" data-key="archive:${esc(e.code)}">архив</button>` : ""}`
         : `<button class="link" data-act="settings">указать папку</button>`}</div>
-      ${e.configured && !e.reachable ? `<div class="warnline">папка недоступна</div>` : ""}</div>`;
+      ${e.configured && !e.reachable ? `<div class="warnline">папка недоступна</div>` : ""}
+      ${e.pbi_publish ? `<div class="srv" title="Публикация в Power BI Service">Power BI${e.pbi_workspace ? `: <b>${esc(e.pbi_workspace)}</b>` : ""} ·
+        <button class="link" data-act="pbienvpub" data-e="${esc(e.code)}">опубликовать…</button> ·
+        <button class="link" data-act="pbienvcheck" data-e="${esc(e.code)}">сверить</button></div>` : ""}</div>`;
   }
   if (!reps.length) {
     const msg = !all.length ? "Отчётов пока нет. Укажите папки в «Настройках» — найденные отчёты появятся ниже." : "Ничего не найдено";
@@ -646,14 +694,324 @@ function cell(r, e) {
     ? `<button class="ibtn ${i.status === "changed" ? "hl" : ""}" data-act="fix" data-r="${esc(r.id)}" data-e="${e.code}" title="Зафиксировать версию и переименовать папку">${ICON.tag}Зафиксировать</button>` : "";
   const copyBtn = i.version
     ? `<button class="ibtn" data-act="copy" data-r="${esc(r.id)}" data-e="${e.code}" title="Копировать эту версию">${ICON.copy}</button>` : "";
-  return `<div class="inst st-${i.status}">
+  return `<div class="inst st-${i.status}">${svcDot(r, e, i)}
     <div>${ver}</div>${badge}
     <div class="meta" title="${esc(i.path)}">${esc(i.rel)}<br>изменён ${fmtDate(i.mtime)}</div>
     <div class="pills">${pills}</div>
     <div class="tools">${fixBtn}${copyBtn}
       <button class="ibtn" data-act="openfolder" data-r="${esc(r.id)}" data-e="${e.code}" title="Открыть папку">${ICON.folder}</button>
       ${e.prod ? "" : `<button class="ibtn" data-act="openreport" data-r="${esc(r.id)}" data-e="${e.code}" title="Открыть в Power BI Desktop">${ICON.open}</button>`}
-    </div>${prod}</div>`;
+    </div>${prod}${svcLine(r, e, i)}</div>`;
+}
+
+/* ---------- Power BI Service ---------- */
+const REFRESH_TEXT = { Completed: "успешно", Failed: "ошибка", Unknown: "идёт", Disabled: "выключено", unknown: "нет доступа" };
+// Known refresh error codes of Power BI -> "short — what to do".
+const REFRESH_ERR = [
+  [/UnboundDataSources|NoGateway|GatewayNotFound/i, "не привязан шлюз — в Service: модель → Параметры → «Подключения шлюза и облака», сопоставьте источник с подключением шлюза"],
+  [/Credential|InvalidConnectionCredentials|AccessUnauthorized|Login failed/i, "нет учётных данных — в Service: модель → Параметры → учётные данные источника"],
+  [/Gateway.*(Offline|Unreachable)/i, "шлюз недоступен — проверьте, что шлюз запущен"],
+  [/DailyRefreshLimitExceeded/i, "исчерпан дневной лимит обновлений (8 в сутки на модель без Premium: по расписанию и через API вместе) — завтра обновится само; каждая публикация с галочкой «обновить данные» тратит одно из восьми"],
+];
+function refreshErrText(code) {
+  if (!code) return "";
+  const hit = REFRESH_ERR.find(([re]) => re.test(code));
+  const short = code.replace(/^ModelRefresh_ShortMessage_/, "");
+  return hit ? `${hit[1]} (${short})` : short;
+}
+const STEP_TEXT = { read: "читаю из Service", prepare: "готовлю файлы", model: "модель", report: "отчёт", refresh: "запускаю обновление", verify: "проверяю, что опубликовалось" };
+
+function svcStatus(s, i, env) {
+  const c = s.check || {}, p = s.published || {};
+  if (!s.linked) return { cls: "", txt: "не привязан" };
+  if (!c.hash) return { cls: "", txt: p.version ? `опубликована v${p.version} · не сверено` : "не сверено" };
+  const ver = c.version ? `v${c.version}` : "";
+  if (s.local_same) return { cls: "sv-ok", txt: `${ver || "v" + (i && i.version)} — ${s.source === env ? "опубликована отсюда" : "совпадает"}` };
+  if (s.source && s.source !== env) return { cls: "sv-old", txt: `в Service ${ver} — из ${s.source}`.replace("  ", " "), differs: true, other: true };
+  if (c.version) return { cls: "sv-old", txt: `в Service ${ver}${i && i.version ? `, здесь v${i.version}` : ""}`, differs: true };
+  return { cls: "sv-chg", txt: "в Service другое содержимое", differs: true };
+}
+
+// Corner mark of a card: none - not published to Power BI from here;
+// green - Service has exactly this copy and the data refresh is fine;
+// yellow - published, but the app was not updated after it;
+// purple - Service has another version; red - refresh or check failed.
+function svcDot(r, e, i) {
+  const s = (r.service || {})[e.code];
+  if (!s || !s.linked) return "";
+  const c = s.check || {}, p = s.published || {};
+  if (!c.hash && !p.version) return "";
+  const where = `Power BI «${s.workspace}»`;
+  let cls, tip;
+  if (c.error) { cls = "d-bad"; tip = `${where}: сверка не удалась — ${errText(c.error)}`; }
+  else if (c.refresh && c.refresh.status === "Failed") {
+    cls = "d-bad"; tip = `${where}: ошибка обновления данных — ${refreshErrText(c.refresh.error) || "см. Service"}`;
+  } else {
+    const st = svcStatus(s, i, e.code);
+    cls = s.local_same ? "d-ok" : "d-chg";
+    tip = `${where}: ${st.txt}`;
+    if (s.app && s.app.stale) {
+      cls = "d-app";
+      tip += `
+Приложение «${s.app.name}» не обновлено после публикации — в Service нажмите «Обновить приложение»`;
+    }
+  }
+  return `<span class="pbidot ${cls}" title="${esc(tip)}"></span>`;
+}
+
+function appLine(s) {
+  const a = s.app;
+  if (!a) return "";
+  const url = `https://app.powerbi.com/groups/${esc(s.workspace_id)}/list`;
+  if (a.stale) {
+    return `<br><span style="color:#ca8a04;font-weight:600" title="Приложение показывает сотрудникам прежнюю версию, пока его не обновят">приложение «${esc(a.name)}» не обновлено</span>
+      · <a class="link" target="_blank" rel="noopener" href="${url}" title="Открыть рабочую область — там кнопка «Обновить приложение»">обновить</a>`;
+  }
+  return `<br><span class="muted" title="${a.in_app === false ? "Этого отчёта нет в приложении — проверьте его состав" : ""}">приложение «${esc(a.name)}» ${a.in_app === false ? "(отчёта в нём нет) " : ""}· обновлено ${fmtDate(a.last_update)}</span>`;
+}
+
+function diffText(d) {
+  if (!d) return "";
+  const n = d.counts || [0, 0, 0];
+  const lines = [];
+  if (n[2]) lines.push(`отличаются (${n[2]}):\n  ` + d.differ.join("\n  "));
+  if (n[0]) lines.push(`есть только здесь (${n[0]}):\n  ` + d.only_local.join("\n  "));
+  if (n[1]) lines.push(`есть только в Service (${n[1]}):\n  ` + d.only_service.join("\n  "));
+  return lines.join("\n");
+}
+
+function svcLine(r, e, i) {
+  const s = (r.service || {})[e.code];
+  if (!s) return "";
+  const id = `data-r="${esc(r.id)}" data-e="${esc(e.code)}"`;
+  if (!s.linked) {
+    return `<div class="svcline">Power BI: <b>не привязан</b>${s.name ? ` · будет создан «${esc(s.name)}»` : ""}
+      <div class="tools"><button class="ibtn" data-act="pbilink" ${id} title="Выбрать рабочую область и отчёт в Power BI">Привязать…</button>
+      ${s.name !== null && s.name !== undefined && i.version ? `<button class="ibtn" data-act="pbipub" ${id}>Опубликовать</button>` : ""}</div></div>`;
+  }
+  const c = s.check || {};
+  const st = svcStatus(s, i, e.code);
+  const want = e.server;
+  const srv = c.server ? `<span title="Сервер внутри опубликованной модели">сервер <b style="color:${want && c.server !== want ? "var(--bad)" : "inherit"}">${esc(c.server)}</b></span>` : "";
+  const refErr = refreshErrText(c.refresh && c.refresh.error);
+  const ref = c.refresh && c.refresh.status
+    ? `данные: <b style="color:${c.refresh.status === "Failed" ? "var(--bad)" : "inherit"}" title="${esc(refErr)}">${esc(c.refresh.status === "Failed" && refErr ? refErr.split(" — ")[0] : (REFRESH_TEXT[c.refresh.status] || c.refresh.status))}</b>${c.refresh.end ? " " + fmtDate(c.refresh.end) : ""}` : "";
+  const tip = c.error ? errText(c.error) : diffText(c.diff);
+  const canPub = i.version && i.status !== "changed";
+  return `<div class="svcline" title="${esc(tip)}">Power BI «${esc(s.workspace)}»: <span class="${st.cls}">${esc(st.txt)}</span>
+    ${c.date ? `<span class="muted"> · сверено ${fmtDate(c.date)}</span>` : ""}
+    ${srv || ref ? `<br>${[srv, ref].filter(Boolean).join(" · ")}` : ""}
+    ${appLine(s)}
+    ${(s.shared_with || []).length ? `<br><span title="Эти среды публикуют в один и тот же отчёт — у сотрудников одна ссылка">общий с ${s.shared_with.map(x => esc(x)).join(", ")}</span>` : ""}
+    <div class="tools">
+      ${canPub ? `<button class="ibtn ${st.differs ? "hl" : ""}" data-act="pbipub" ${id} title="Опубликовать v${esc(i.version)} в «${esc(s.workspace)}»">Опубликовать</button>` : ""}
+      <button class="ibtn" data-act="pbicheck" ${id} title="Прочитать из Service и сравнить по содержимому">Сверить</button>
+      <a class="ibtn" target="_blank" rel="noopener" href="https://app.powerbi.com/groups/${esc(s.workspace_id)}/reports/${esc(s.report_id)}" title="Открыть отчёт в Power BI Service">${ICON.open}</a>
+      <button class="ibtn" data-act="pbilink" ${id} title="Перепривязать или отвязать">${ICON.pen}</button>
+    </div></div>`;
+}
+
+function pbiChip() {
+  const p = S.pbi || {};
+  if (!(p.envs || []).length) return "";
+  const a = p.auth || {};
+  const running = (p.jobs || []).find(j => j.status === "running");
+  let cls = "s-ok", txt = (a.user || "вход выполнен").split("@")[0];
+  if (!a.configured) { cls = "s-bad"; txt = "не настроен"; }
+  else if (!a.signed_in) { cls = "s-warn"; txt = "войти"; }
+  if (running) { cls = "s-run"; txt = `${running.kind === "publish" ? "публикую" : "сверяю"} ${running.items.length}/${running.total}`; }
+  return `<button class="dwh pbichip ${cls}" data-act="pbimenu" data-k="${running ? esc(running.id) : ""}" title="Power BI Service: вход, публикация, сверка${a.user ? "\n" + esc(a.user) : ""}">
+    <span class="lamp"></span><span class="txt"><span class="nm">Power BI</span><span class="ago">${esc(txt)}</span></span></button>`;
+}
+
+async function pbiModal() {
+  const draw = async () => {
+    let st;
+    try { st = await api("pbi_status", {}); } catch (e) { return toast(errText(e), true); }
+    const a = st.auth;
+    let body;
+    if (!a.configured) {
+      body = `<div class="alert">Не указан Client ID приложения. Откройте <button class="link" data-act="settings" data-tab="pbi"><b>Настройки → Power BI Service</b></button>.</div>`;
+    } else if (a.pending) {
+      body = (a.pending.stage === "pbi"
+        ? `<div class="alert">Вход выполнен. <b>Шаг 2 из 2</b> — доступ к обновлению данных в Power BI: введите новый код и нажмите «Принять» в окне разрешений.</div>`
+        : "") + `<p class="lead">Откройте страницу входа Microsoft и введите код. После входа это окно обновится само.</p>
+        <div class="devcode">${esc(a.pending.user_code)}</div>
+        <div style="display:flex;gap:8px;justify-content:center">
+          <button class="btn sm" data-copy="${esc(a.pending.user_code)}">Копировать код</button>
+          <a class="btn sm primary" target="_blank" rel="noopener" href="${esc(a.pending.verification_uri)}">${ICON.open}Открыть ${esc(a.pending.verification_uri.replace(/^https?:\/\//, ""))}</a></div>`;
+    } else if (a.signed_in) {
+      body = `<p class="lead">Вход выполнен: <b>${esc(a.user)}</b>. Доступ хранится зашифрованным только для вашей учётки Windows на этом компьютере.</p>` +
+        (a.pbi_consent === false ? `<div class="alert">Нет доступа к Power BI API: обновление данных и чтение приложений. Публикация работает.
+          <div style="margin-top:8px"><button class="btn sm primary" id="bConsent">Дать доступ</button></div></div>` : "");
+    } else {
+      body = `<p class="lead">Войдите своей учётной записью Microsoft — той же, что в Power BI. Публикация идёт от вашего имени, с вашими правами в рабочих областях.</p>` +
+        (a.error ? `<div class="alert">Прошлая попытка: ${esc(a.error.error)} ${esc(a.error.description || "")}</div>` : "");
+    }
+    const jobs = (st.jobs || []).slice().reverse();
+    openModal(`<h3>Power BI Service</h3>${body}
+      ${jobs.length ? `<h4>Последние задания</h4>${jobs.map(j => `<div class="jobrow"><div class="st">${j.status === "running" ? "…" : j.status === "done" ? "✓" : "!"}</div>
+        <div style="flex:1">${j.kind === "publish" ? "Публикация" : "Сверка"} · ${fmtDate(j.started)} · ${j.items.length}/${j.total}</div>
+        <button class="btn sm" data-job="${esc(j.id)}">Подробно</button></div>`).join("")}` : ""}
+      <div class="foot"><button class="btn" id="bNo">Закрыть</button>
+        ${a.configured && a.signed_in ? `<button class="btn" id="bOut">Выйти</button>` : ""}
+        ${a.configured && !a.signed_in && !a.pending ? `<button class="btn primary" id="bIn">Войти</button>` : ""}</div>`);
+    $("#bNo").onclick = () => { clearInterval(timer); closeModal(); load(); };
+    if ($("#bOut")) $("#bOut").onclick = async () => { await api("pbi_logout", {}); draw(); };
+    if ($("#bIn")) $("#bIn").onclick = async () => {
+      try { await api("pbi_login", {}); draw(); } catch (e) { toast(errText(e), true); }
+    };
+    if ($("#bConsent")) $("#bConsent").onclick = async () => {
+      try { await api("pbi_login", { stage: "pbi" }); pendingSeen = true; draw(); } catch (e) { toast(errText(e), true); }
+    };
+    document.querySelectorAll("[data-job]").forEach(b => b.onclick = () => { clearInterval(timer); jobModal(b.dataset.job); });
+    if (a.signed_in && !a.pending && pendingSeen) { clearInterval(timer); toast(a.pbi_consent === false ? "Вход выполнен, но без доступа к обновлению данных" : "Вход в Power BI выполнен"); }
+    pendingSeen = !!a.pending;
+  };
+  let pendingSeen = false;
+  const timer = setInterval(() => { if (pendingSeen && $("#veil").classList.contains("show")) draw(); }, 3000);
+  await draw();
+}
+
+async function linkModal(rid, env, wsId) {
+  const r = S.reports.find(x => x.id === rid);
+  openModal(`<h3>Привязать к Power BI — ${esc(r.name)}</h3><p class="lead">Читаю рабочие области…</p>`);
+  let d;
+  try { d = await api("pbi_items", { report: rid, env, workspace_id: wsId || "" }); } catch (e) { closeModal(); if (!e.silent) toast(errText(e), true); return; }
+  const sel = (items, cur) => `<option value="">— создать новый —</option>` +
+    items.map(x => `<option value="${esc(x.id)}" ${x.id === cur ? "selected" : ""}>${esc(x.name)}</option>`).join("");
+  const ws = d.workspace;
+  const sib = d.sibling || {};
+  const rc = d.linked.report_id || sib.report_id || d.guess.report_id;
+  const mc = d.linked.model_id || sib.model_id || d.guess.model_id;
+  const s = (r.service || {})[env] || {};
+  const wsOpts = `<option value="">— выберите —</option>` + d.workspaces.map(w =>
+    `<option value="${esc(w.id)}" ${ws && w.id === ws.id ? "selected" : ""}>${esc(w.name)}</option>`).join("");
+  openModal(`<h3>Привязать к Power BI — ${esc(r.name)}</h3>
+    <p class="lead">${envTag(env)} Выберите отчёт, который уже опубликован: при публикации он <b>обновится на месте</b> —
+      ссылка и место в приложении сохранятся. «Создать новый» — появится второй отчёт рядом со старым.</p>
+    <div class="field"><label>Рабочая область</label><select id="lWs">${wsOpts}</select></div>
+    ${ws ? `
+    ${!d.linked.report_id && sib.report_id ? `<div class="alert info">Подставлен тот же отчёт, что у ${envTag(sib.env)} — обе среды будут публиковать в него (одна ссылка для сотрудников). В ячейке будет видно, из какой среды он опубликован.</div>`
+      : !d.linked.report_id && (d.guess.report_id || d.guess.model_id) ? `<div class="alert info">Отчёт подобран по названию — проверьте.</div>` : ""}
+    <div class="field"><label>Отчёт в рабочей области «${esc(ws.name)}»</label><select id="lRep">${sel(d.reports, rc)}</select></div>
+    <div class="field"><label>Семантическая модель (обычно с тем же названием)</label><select id="lMod">${sel(d.models, mc)}</select></div>
+    <div class="field" id="lNameBox"><label>Название нового отчёта и модели</label><input type="text" id="lName" value="${esc(s.name || d.new_name)}"></div>`
+    : `<div class="alert">Рабочая область с названием отчёта не найдена — выберите её в списке.</div>`}
+    <div class="foot">${s.linked || s.name ? `<button class="btn danger" id="lUn" style="margin-right:auto">Отвязать</button>` : ""}
+      <button class="btn" id="lNo">Отмена</button><button class="btn primary" id="lYes" ${ws ? "" : "disabled"}>Сохранить</button></div>`);
+  $("#lWs").onchange = () => { if ($("#lWs").value) linkModal(rid, env, $("#lWs").value); };
+  const sync = () => {
+    if (!ws) return;
+    $("#lNameBox").style.display = $("#lRep").value || $("#lMod").value ? "none" : "";
+    const rep = d.reports.find(x => x.id === $("#lRep").value);
+    if (rep && !$("#lMod").value) {
+      const m = d.models.find(x => x.name === rep.name);
+      if (m) $("#lMod").value = m.id;
+    }
+  };
+  if (ws) { $("#lRep").onchange = sync; sync(); }
+  $("#lNo").onclick = closeModal;
+  if ($("#lUn")) $("#lUn").onclick = async () => {
+    if (!await confirmBox("Отвязать", "Забыть связь с отчётом в Service? В самом Service ничего не удаляется.", "Отвязать")) return;
+    await api("pbi_unlink", { report: rid, env }); load();
+  };
+  $("#lYes").onclick = async () => {
+    try {
+      await api("pbi_link", { report: rid, env, workspace_id: ws.id, report_id: $("#lRep").value, model_id: $("#lMod").value, name: $("#lName").value });
+      closeModal();
+      toast($("#lRep").value ? `Привязано к «${ws.name}»` : `При публикации в «${ws.name}» будет создан новый отчёт`);
+      await load();
+    } catch (e) { if (!e.silent) toast(errText(e), true); }
+  };
+}
+
+function publishModal(env, only) {
+  const ev = envOf(env);
+  const rows = S.reports.filter(r => r.instances[env] && r.instances[env].exists && (r.service || {})[env] && (!only || r.id === only));
+  openModal(`<h3>Опубликовать в Power BI — ${esc(ev.title)}</h3>
+    <p class="lead">${envTag(env)} Публикуется копия из папки этой среды (сервер внутри — ${esc(ev.server || "как в папке")}),
+      каждый отчёт — в свою рабочую область. Отчёт обновляется на месте; приложение после этого нужно обновить вручную.</p>
+    <div class="field"><label>Что публикуем</label>${rows.map(r => {
+      const i = r.instances[env], s = r.service[env];
+      const st = svcStatus(s, i, env);
+      const versioned = i.version && i.status !== "changed";
+      const linked = s.linked || (s.name !== null && s.name !== undefined);
+      const can = versioned && linked;
+      const on = can && (only === r.id || (!only && st.differs));
+      const note = !versioned ? `<span style="color:var(--chg)">есть незафиксированные правки — сначала «Зафиксировать»</span>`
+        : !linked ? `не привязан — <button class="link" data-act="pbilink" data-r="${esc(r.id)}" data-e="${esc(env)}">привязать…</button>`
+        : esc(`→ «${s.workspace || "?"}» · ` + (s.linked ? `сейчас: ${st.txt}` : `будет создан новый «${s.name}»`)) +
+          (s.shared_prod && !ev.prod ? ` · <b style="color:var(--bad)">общий с продом — сотрудники увидят сразу</b>` : "");
+      return `<label class="tgt ${on ? "on" : ""}" data-env="${esc(r.id)}">
+        <input type="checkbox" value="${esc(r.id)}" data-prod="${ev.prod || s.shared_prod ? 1 : 0}" ${on ? "checked" : ""} ${can ? "" : "disabled"}>
+        <div><div class="line1"><b>${esc(r.name)}</b> ${i.version ? `v${esc(i.version)}` : ""}</div><div class="note">${note}</div></div></label>`;
+    }).join("") || '<div class="empty-note">В этой среде нет отчётов</div>'}</div>
+    <label class="check" style="margin-bottom:6px"><input type="checkbox" id="uRef" checked> Обновить данные после публикации</label>
+    <div class="muted" style="margin:0 0 10px 24px">На Pro — не больше 8 обновлений модели в сутки, вместе с расписанием. Без обновления изменения в модели могут потребовать очистки данных — тогда публикация модели будет отклонена.</div>
+    <div class="alert" id="uProdBox" style="display:none"><label class="check"><input type="checkbox" id="uProd"> Понимаю: публикую в отчёты, которые смотрят сотрудники</label></div>
+    <div class="foot"><button class="btn" id="uNo">Отмена</button><button class="btn primary" id="uGo">Опубликовать</button></div>`);
+  const sync = () => {
+    const picked = [...document.querySelectorAll(".tgt input:checked")];
+    document.querySelectorAll(".tgt").forEach(l => l.classList.toggle("on", l.querySelector("input").checked));
+    const prod = picked.some(x => x.dataset.prod === "1");
+    $("#uProdBox").style.display = prod ? "" : "none";
+    $("#uGo").disabled = !picked.length || (prod && !$("#uProd").checked);
+    $("#uGo").textContent = picked.length > 1 ? `Опубликовать (${picked.length})` : "Опубликовать";
+  };
+  document.querySelectorAll(".tgt input").forEach(x => x.onchange = sync);
+  $("#uProd").onchange = sync;
+  sync();
+  $("#uNo").onclick = closeModal;
+  $("#uGo").onclick = async () => {
+    const tasks = [...document.querySelectorAll(".tgt input:checked")].map(x => ({ report: x.value, env }));
+    $("#uGo").disabled = true;
+    try {
+      const res = await api("pbi_publish", { tasks, refresh: $("#uRef").checked, confirm_prod: $("#uProd").checked });
+      jobModal(res.job, ev);
+    } catch (e) { $("#uGo").disabled = false; if (!e.silent) toast(errText(e), true); }
+  };
+}
+
+async function runCheck(body) {
+  try { const res = await api("pbi_check", body); jobModal(res.job); }
+  catch (e) { if (!e.silent) toast(errText(e), true); }
+}
+
+async function jobModal(id, ev) {
+  let job;
+  const draw = () => {
+    const done = job.status !== "running";
+    const spaces = [...new Map(job.items.filter(i => i.ok && i.workspace_id).map(i => [i.workspace_id, i.workspace])).entries()];
+    const items = job.items.map(it => {
+      const res = it.ok === null ? `<span class="muted">${esc(STEP_TEXT[it.step] || "…")}</span>`
+        : it.ok ? (job.kind === "publish"
+          ? `опубликована v${esc(it.version)}${it.refresh === "requested" ? " · обновление данных запущено" : it.refresh && it.refresh.code ? ` · <span style="color:var(--bad)">обновление не запустилось: ${esc(errText(it.refresh))}</span>` : ""}` +
+            (it.verify && it.verify.error ? `<br><span style="color:var(--old)">проверка не удалась: ${esc(errText(it.verify.error))}</span>`
+              : it.verify && !it.verify.same ? `<br><span style="color:var(--old)">прочитанное из Service отличается от папки — см. подсказку в ячейке</span>` : "<br>проверено: в Service то же содержимое")
+          : it.same ? `совпадает${it.version ? ` — v${esc(it.version)}` : ""}` : it.version ? `в Service v${esc(it.version)}` : "в Service другое содержимое")
+        : `<span style="color:var(--bad)">${esc(errText(it.error))}</span>`;
+      return `<div class="jobrow"><div class="st">${it.ok === null ? "…" : it.ok ? "✓" : "✗"}</div>
+        <div style="flex:1">${envTag(it.env)} <b>${esc(repName(it.report))}</b><br>${res}</div></div>`;
+    }).join("");
+    const waiting = job.total - job.items.length;
+    openModal(`<h3>${job.kind === "publish" ? "Публикация в Power BI" : "Сверка с Power BI"}</h3>
+      <p class="lead">${done ? "Готово." : "Идёт… окно можно закрыть, задание продолжится."} ${job.items.length}/${job.total}</p>
+      ${items}${waiting > 0 ? `<div class="muted" style="margin-top:6px">в очереди: ${waiting}</div>` : ""}
+      ${done && job.kind === "publish" && spaces.length ? `<div class="alert info" style="margin-top:12px">Осталось обновить приложение: откройте рабочую область → «Обновить приложение».
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">${spaces.map(([id, name]) =>
+          `<a class="btn sm primary" target="_blank" rel="noopener" href="https://app.powerbi.com/groups/${esc(id)}/list">${ICON.open}${esc(name)}</a>`).join("")}</div></div>` : ""}
+      <div class="foot"><button class="btn" id="jNo">Закрыть</button></div>`);
+    $("#jNo").onclick = () => { clearInterval(timer); closeModal(); load(); };
+  };
+  const tick = async () => {
+    try { job = await api("pbi_job", { job: id }); } catch (e) { clearInterval(timer); return toast(errText(e), true); }
+    if (!$("#veil").classList.contains("show") && job.items.length) { clearInterval(timer); return load(); }
+    draw();
+    if (job.status !== "running") { clearInterval(timer); load(); }
+  };
+  const timer = setInterval(tick, 1500);
+  await tick();
 }
 
 function prodLine(r, e) {
@@ -700,7 +1058,7 @@ function plural(n, one, few, many) {
 }
 function renderDwh() {
   const list = S.dwh || [];
-  $("#dwh").innerHTML = nightlyChips() + compareChip() + list.map(d => {
+  $("#dwh").innerHTML = pbiChip() + nightlyChips() + compareChip() + list.map(d => {
     let cls, title, txt;
     if (d.pending) {
       cls = "s-wait"; title = "Проверяю…"; txt = "проверяю…";
@@ -1296,7 +1654,10 @@ const J = {
   report_removed: d => `Отчёт «${esc(d.name)}» удалён с диска${d.from_archive ? " (из архива)" : ""}: папок ${(d.removed || []).length}`,
   code_pushed: d => `Код отправлен: ветка <b>${esc(d.branch)}</b>${d.sha ? `, коммит ${esc(d.sha.slice(0, 8))} (${d.files} файл.) — ${esc(d.message)}` : ""}`,
   code_pulled: d => `Код подтянут: ${esc((d.old || "").slice(0, 8))} → <b>${esc((d.new || "").slice(0, 8))}</b> (${esc(d.branch)})`,
-  config_saved: d => `Сохранены настройки (${esc((d.envs || []).join(", "))})`
+  config_saved: d => `Сохранены настройки (${esc((d.envs || []).join(", "))})`,
+  pbi_published: d => `Опубликована в Power BI <b>v${esc(d.version)}</b> → «${esc(d.workspace)}»${d.created ? " (создан новый отчёт)" : ""}${d.refresh === "requested" ? "; запущено обновление данных" : ""}`,
+  pbi_linked: d => d.new ? `Power BI: при публикации будет создан новый отчёт в «${esc(d.workspace)}»` : `Привязан к отчёту в Power BI «${esc(d.workspace)}»`,
+  pbi_unlinked: () => "Отвязан от Power BI Service"
 };
 function repName(id) { return (S.reports.find(r => r.id === id) || {}).name || id || ""; }
 function renderJournal() {
@@ -1481,6 +1842,7 @@ function readSettingsForm() {
   CFG.reports_archive_root = $("#sRepArch").value;
   CFG.repo_url = $("#sRepo").value;
   CFG.schema_compare = { schemas: $("#sCmpSchemas").value, ignore: $("#sCmpIgnore").value };
+  CFG.powerbi = { tenant_id: $("#sPbiTenant").value.trim(), client_id: $("#sPbiClient").value.trim() };
   document.querySelectorAll("[data-ef]").forEach(el => {
     const env = CFG.envs[+el.dataset.ei];
     env[el.dataset.ef] = el.type === "checkbox" ? el.checked : el.value;
@@ -1535,6 +1897,11 @@ function drawSettings() {
       ${kind === "network" && OPEN_HOWTO.has(k) ? howtoHtml(e) : ""}
     </div>`;
   }).join("");
+  const pbiAuth = INFO.pbi || {};
+  const pbiRows = CFG.envs.map((e, k) => `
+      <div>${envTag(e.code || "?")} ${esc(e.title || "")}</div>
+      <label class="check"><input type="checkbox" data-ei="${k}" data-ef="pbi_publish" ${e.pbi_publish ? "checked" : ""}> публиковать</label>
+      <input type="text" data-ei="${k}" data-ef="pbi_workspace" value="${esc(e.pbi_workspace || "")}" placeholder="пусто — у каждого отчёта своя">`).join("");
   openModal(`<h3>Настройки</h3>
     <p class="lead">Где лежат отчёты в каждой среде и какой сервер ставить внутри. Сохраняется в config.json рядом с приложением —
       на другом компьютере просто укажите свои папки.</p>
@@ -1555,6 +1922,18 @@ function drawSettings() {
       <div class="c12"><span class="flabel">Ссылка на репозиторий приложения (кнопка вверху)</span><input type="text" id="sRepo" value="${esc(CFG.repo_url || "")}" placeholder="https://github.com/user/repo">
         <div class="muted" style="margin-top:4px">пусто — кнопка скрыта</div></div>
     </div>
+    <h4>Power BI Service — публикация</h4>
+    <p class="muted" style="margin:-4px 0 10px">Для кнопок «Опубликовать» и «Сверить». Нужна регистрация приложения в Microsoft Entra ID
+      (публичный клиент, без секрета) — инструкция в README.</p>
+    <div class="fgrid">
+      <div class="c6"><span class="flabel">Tenant ID — «Идентификатор каталога (клиента)»</span><input type="text" id="sPbiTenant" value="${esc((CFG.powerbi || {}).tenant_id || "")}" placeholder="пусто — любая организация"></div>
+      <div class="c6"><span class="flabel">Client ID — «Идентификатор приложения (клиента)»</span><input type="text" id="sPbiClient" value="${esc((CFG.powerbi || {}).client_id || "")}" placeholder="00000000-0000-0000-0000-000000000000"></div>
+      <div class="c12 muted">${pbiAuth.signed_in ? `Вход выполнен: <b>${esc(pbiAuth.user)}</b>` : pbiAuth.configured ? "Вход ещё не выполнен — после сохранения: значок «Power BI» вверху → «Войти»." : "После сохранения вверху появится значок «Power BI» → «Войти»."}</div>
+    </div>
+    <p class="muted" style="margin:10px 0">Отметьте среды, из которых публикуете (у нас — TEST и PROD). Рабочая область выбирается у каждого отчёта при
+      «Привязать…» и подбирается по названию отчёта («Yuki BI» → рабочая область «Yuki BI»). Если все отчёты среды идут в одну
+      рабочую область — впишите её, она будет выбрана сразу.</p>
+    <div class="pbitable"><div class="hd">Среда</div><div class="hd"></div><div class="hd">Рабочая область по умолчанию (название или ID)</div>${pbiRows}</div>
     <h4>Обновление DWH — необязательно</h4>
     <div class="muted" style="margin:-4px 0 10px">Вверху страницы покажется дата и время последнего обновления каждой базы.
       Вход — под вашей учёткой Windows; SQL-логин указывайте, только если Windows-вход не пускает.</div>
@@ -1742,6 +2121,12 @@ document.addEventListener("click", async ev => {
     if (act === "settings") return settingsModal();
     if (act === "compare") return compareModal(false);
     if (act === "nightly") return nightlyModal();
+    if (act === "pbimenu") return k ? jobModal(k, null) : pbiModal();
+    if (act === "pbilink") return linkModal(r, e);
+    if (act === "pbipub") return publishModal(e, r);
+    if (act === "pbienvpub") return publishModal(e, null);
+    if (act === "pbicheck") return runCheck({ report: r, env: e });
+    if (act === "pbienvcheck") return runCheck({ env: e });
     if (act === "dwhrefresh") {
       b.classList.add("s-wait");
       const res = await api("refresh_dwh", {});
@@ -1842,6 +2227,16 @@ load().then(() => {
   }
 });
 window.addEventListener("scroll", () => $("#topbar").classList.toggle("scrolled", window.scrollY > 4), { passive: true });
+// Back from the service (an app may have been updated): read the apps
+// again, at most once a minute.
+let appsReadAt = 0;
+window.addEventListener("focus", async () => {
+  if (!(S.pbi && S.pbi.auth && S.pbi.auth.signed_in) || Date.now() - appsReadAt < 60000) return;
+  appsReadAt = Date.now();
+  try { await api("pbi_apps", { force: true }); load(); } catch (e) { /* only a hint */ }
+});
+// ...and once shortly after start.
+setTimeout(() => window.dispatchEvent(new Event("focus")), 3000);
 setInterval(() => { if (!$("#veil").classList.contains("show") && !document.hidden) load(); }, 10000);
 </script>
 </body>

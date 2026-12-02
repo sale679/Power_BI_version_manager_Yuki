@@ -33,7 +33,9 @@
       "account": "",
       "server": "",
       "prod": false,
-      "backup": false
+      "backup": false,
+      "pbi_publish": false,
+      "pbi_workspace": ""
     },
     {
       "code": "TEST",
@@ -45,7 +47,9 @@
       "account": "",
       "server": "",
       "prod": false,
-      "backup": false
+      "backup": false,
+      "pbi_publish": true,
+      "pbi_workspace": ""
     },
     {
       "code": "PROD",
@@ -57,7 +61,13 @@
       "account": "",
       "server": "",
       "prod": true,
-      "backup": true
+      "backup": true,
+      "pbi_publish": true,
+      "pbi_workspace": ""
     }
-  ]
+  ],
+  "powerbi": {
+    "tenant_id": "",
+    "client_id": ""
+  }
 }
