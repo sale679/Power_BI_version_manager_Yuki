@@ -10,6 +10,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import report_manager as rm  # noqa: E402
 
+# Never touch the queue file of the running app.
+rm.QUEUE_FILE = Path(tempfile.mkdtemp()) / "pbi_queue.json"
+
 
 def make_project(folder: Path, name: str, server: str = "dev") -> Path:
     """Create a minimal PBIP project in folder."""
@@ -610,6 +613,88 @@ class DeleteDataflowsTest(unittest.TestCase):
                 self.assertEqual(cm.exception.code, "del_not_old")
         finally:
             rm.inventory_data = saved
+
+
+class WatchRefreshTest(unittest.TestCase):
+    """The watcher waits for OUR refresh, not the previous one."""
+
+    def setUp(self):
+        rm._RUNNING.clear()
+        rm._WATCH_GEN.clear()
+
+    def run_watch(self, histories, since):
+        from unittest import mock
+        calls = iter(histories)
+
+        class Fab:
+            def item_history(self, *a):
+                return next(calls)
+        saved, saved_upd = rm.FAB, rm._update_inventory_model
+        got = []
+        rm.FAB = Fab()
+        rm._update_inventory_model = lambda k, **f: got.append(f["history"])
+        try:
+            with mock.patch.object(rm.time, "sleep"),                     mock.patch.object(rm, "_notify_safe"):
+                rm._watch_refresh({"id": "a", "name": "a", "kind": "model",
+                                   "workspace_id": "w"}, since)
+        finally:
+            rm.FAB, rm._update_inventory_model = saved, saved_upd
+        return got
+
+    def test_skips_previous_refresh(self):
+        old = {"last": {"status": "Failed", "start": "2026-12-03T10:00:00Z"}}
+        run = {"last": {"status": "Unknown", "start": "2026-12-03T12:00:05Z"}}
+        new = {"last": {"status": "Completed",
+                        "start": "2026-12-03T12:00:05Z"}}
+        got = self.run_watch([old, run, new], "2026-12-03T12:00:00+00:00")
+        self.assertEqual(got, [new])
+        self.assertNotIn("a", rm._RUNNING)
+
+    def test_retired_watcher_leaves_running_alone(self):
+        from unittest import mock
+
+        def hist(*a):
+            # A newer start of the same item while this one polls.
+            rm._WATCH_GEN["a"] = 99
+            rm._RUNNING.add("a")
+            return {"last": {"status": "Completed",
+                             "start": "2026-12-03T12:00:05Z"}}
+
+        class Fab:
+            item_history = staticmethod(hist)
+        saved = rm.FAB
+        rm.FAB = Fab()
+        try:
+            with mock.patch.object(rm.time, "sleep"):
+                rm._watch_refresh({"id": "a", "name": "a", "kind": "model",
+                                   "workspace_id": "w"})
+        finally:
+            rm.FAB = saved
+        self.assertIn("a", rm._RUNNING)
+
+
+class QueueFileTest(unittest.TestCase):
+    """The queue survives a restart."""
+
+    def test_round_trip(self):
+        base = Path(tempfile.mkdtemp())
+        saved = rm.QUEUE_FILE
+        try:
+            rm.QUEUE_FILE = base / "q.json"
+            with rm._QUEUE_LOCK:
+                rm.REFRESH_QUEUE[:] = ["x", "y"]
+                rm.QUEUE_PAUSED["on"] = True
+                rm._save_queue()
+                rm.REFRESH_QUEUE.clear()
+                rm.QUEUE_PAUSED["on"] = False
+            rm._load_queue()
+            self.assertEqual(rm.REFRESH_QUEUE, ["x", "y"])
+            self.assertTrue(rm.QUEUE_PAUSED["on"])
+        finally:
+            rm.QUEUE_FILE = saved
+            rm.REFRESH_QUEUE.clear()
+            rm.QUEUE_PAUSED["on"] = False
+            shutil.rmtree(base, ignore_errors=True)
 
 
 class CredRejectedTest(unittest.TestCase):

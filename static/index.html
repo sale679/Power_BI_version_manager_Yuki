@@ -913,7 +913,7 @@ function pbiChip() {
   let cls = "s-ok", txt = (a.user || "вход выполнен").split("@")[0];
   if (!a.configured) { cls = "s-bad"; txt = "не настроен"; }
   else if (!a.signed_in) { cls = "s-warn"; txt = "войти"; }
-  if (running) { cls = "s-run"; txt = `${running.kind === "publish" ? "публикую" : "сверяю"} ${running.items.length}/${running.total}`; }
+  if (running) { cls = "s-run"; txt = `${running.kind === "publish" ? "публикую" : "сверяю"} ${jobDone(running)}/${running.total}`; }
   return `<button class="dwh pbichip ${cls}" data-act="pbimenu" data-k="${running ? esc(running.id) : ""}" title="Power BI Service: вход, публикация, сверка${a.user ? "\n" + esc(a.user) : ""}">
     <span class="lamp"></span><span class="txt"><span class="nm">Power BI</span><span class="ago">${esc(txt)}</span></span></button>`;
 }
@@ -948,7 +948,7 @@ async function pbiModal() {
     const jobs = (st.jobs || []).slice().reverse();
     openModal(`<h3>Power BI Service</h3>${body}
       ${jobs.length ? `<h4>Последние задания</h4>${jobs.map(j => `<div class="jobrow"><div class="st">${j.status === "running" ? "…" : j.status === "done" ? "✓" : "!"}</div>
-        <div style="flex:1">${j.kind === "publish" ? "Публикация" : "Сверка"} · ${fmtDate(j.started)} · ${j.items.length}/${j.total}</div>
+        <div style="flex:1">${j.kind === "publish" ? "Публикация" : "Сверка"} · ${fmtDate(j.started)} · ${jobDone(j)}/${j.total}</div>
         <button class="btn sm" data-job="${esc(j.id)}">Подробно</button></div>`).join("")}` : ""}
       <div class="foot"><button class="btn" id="bNo">Закрыть</button>
         ${a.configured && a.signed_in ? `<button class="btn" id="bOut">Выйти</button>` : ""}
@@ -1086,7 +1086,7 @@ async function jobModal(id, ev) {
     const items = job.items.map(it => {
       const res = it.ok === null ? `<span class="muted">${esc(STEP_TEXT[it.step] || "…")}</span>`
         : it.ok ? (job.kind === "publish"
-          ? `опубликована v${esc(it.version)}${it.refresh === "requested" ? " · обновление данных запущено" : it.refresh && it.refresh.code ? ` · <span style="color:var(--bad)">обновление не запустилось: ${esc(errText(it.refresh))}</span>` : ""}` +
+          ? `опубликована v${esc(it.version)}${it.refresh === "requested" ? " · обновление данных запущено" : it.refresh === "queued" ? " · обновление данных — в очереди (окно «Подключения»)" : it.refresh && it.refresh.code ? ` · <span style="color:var(--bad)">обновление не запустилось: ${esc(errText(it.refresh))}</span>` : ""}` +
             (it.verify && it.verify.error ? `<br><span style="color:var(--old)">проверка не удалась: ${esc(errText(it.verify.error))}</span>`
               : it.verify && !it.verify.same ? `<br><span style="color:var(--old)">прочитанное из Service отличается от папки — см. подсказку в ячейке</span>` : "<br>проверено: в Service то же содержимое")
           : it.same ? `совпадает${it.version ? ` — v${esc(it.version)}` : ""}` : it.version ? `в Service v${esc(it.version)}` : "в Service другое содержимое")
@@ -1096,7 +1096,7 @@ async function jobModal(id, ev) {
     }).join("");
     const waiting = job.total - job.items.length;
     openModal(`<h3>${job.kind === "publish" ? "Публикация в Power BI" : "Сверка с Power BI"}</h3>
-      <p class="lead">${done ? "Готово." : "Идёт… окно можно закрыть, задание продолжится."} ${job.items.length}/${job.total}</p>
+      <p class="lead">${done ? "Готово." : "Идёт… окно можно закрыть, задание продолжится."} ${jobDone(job)}/${job.total}</p>
       ${items}${waiting > 0 ? `<div class="muted" style="margin-top:6px">в очереди: ${waiting}</div>` : ""}
       ${done && job.kind === "publish" && spaces.length ? `<div class="alert info" style="margin-top:12px">Осталось обновить приложение: откройте рабочую область → «Обновить приложение».
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">${spaces.map(([id, name]) =>
@@ -1358,8 +1358,10 @@ function drawConns() {
   CONN.old = new Set(d ? CONN.oldList || [] : []);
   const body = $("#cnBody");
   if (!body) return;
-  const head = running ? `<div class="alert">Читаю: ${esc(st.step || "…")}${st.total ? ` (${st.done}/${st.total})` : ""}</div>
+  let head = running ? `<div class="alert">Читаю: ${esc(st.step || "…")}${st.total ? ` (${st.done}/${st.total})` : ""}</div>
       <div class="nt-bar"><i style="width:${st.total ? Math.round(100 * st.done / st.total) : 5}%"></i></div>` : "";
+  const lost = CONN.lost ? `<div class="alert">Нет связи с программой (перезапускается?) — ниже последнее известное состояние, очередь может быть уже другой. Переспрашиваю каждые 5 секунд.</div>` : "";
+  head = lost + head;
   if (!d) {
     body.innerHTML = head + (running ? "" : `<p class="lead">Данных ещё нет — нажмите «Обновить данные».</p>`);
   } else {
@@ -1431,11 +1433,23 @@ async function connPoll() {
     CONN.data = r.data; CONN.state = r.state; CONN.queue = r.queue || []; CONN.running = r.running || []; CONN.window = r.window;
     CONN.paused = r.paused; CONN.windowUntil = r.window_until; CONN.notWaited = r.not_waited || []; CONN.logins = r.logins || {};
     CONN.oldList = r.old || []; CONN.parallel = r.parallel || 1;
-  } catch (e) { return toast(errText(e), true); }
+    CONN.lost = false;
+  } catch (e) {
+    /* The app restarts or is busy: show it and ask again - otherwise the
+       window keeps a queue that no longer exists. */
+    if (!CONN.lost) toast(errText(e), true);
+    CONN.lost = true;
+    if ($("#cnBody")) { drawConns(); CONN.timer = setTimeout(connPoll, 5000); }
+    return;
+  }
+  const qf = document.activeElement && document.activeElement.id === "cnQ" ? [$("#cnQ").selectionStart, $("#cnQ").selectionEnd] : null;
   drawConns();
-  const refreshing = (CONN.queue || []).length || (CONN.data && CONN.data.models.some(m => String(((m.history || {}).last || {}).status || "").toLowerCase() === "unknown"));
-  if ((CONN.state.status === "running" || refreshing) && $("#cnBody")) CONN.timer = setTimeout(connPoll, CONN.state.status === "running" ? 2000 : 15000);
-  else if (CONN.state.status === "error" && CONN.state.error) toast(errText(CONN.state.error), true);
+  if (qf && $("#cnQ")) { $("#cnQ").focus(); $("#cnQ").setSelectionRange(qf[0], qf[1]); }
+  const refreshing = (CONN.queue || []).length || (CONN.running || []).length || (CONN.data && CONN.data.models.some(m => String(((m.history || {}).last || {}).status || "").toLowerCase() === "unknown"));
+  if (!$("#cnBody")) return;
+  CONN.timer = setTimeout(connPoll, CONN.state.status === "running" ? 2000 : refreshing ? 15000 : 60000);
+  if (CONN.state.status === "error" && CONN.state.error && !CONN.errShown) { CONN.errShown = true; toast(errText(CONN.state.error), true); }
+  if (CONN.state.status !== "error") CONN.errShown = false;
 }
 
 async function connModal() {
@@ -1567,6 +1581,9 @@ function oauthCard(card) {
 }
 
 
+/* Finished tasks of a job (items appear when a task starts). */
+function jobDone(j) { return (j.items || []).filter(i => i.ok === true || i.ok === false).length; }
+
 function delModal(preselect) {
   const d = CONN.data;
   if (!d) return;
@@ -1640,7 +1657,7 @@ async function delProgress(id, title = "Удаление подключений"
       <div style="flex:1"><b>${esc(it.name || "(без имени)")}</b> <span class="cpath">${esc(it.path || "")}</span>
       ${it.ok === false ? `<br><span style="color:var(--bad)">${esc(errText(it.error))}</span>` : it.ok ? ` <span class="muted">удалено</span>` : ""}</div></div>`).join("");
     const done = job.status !== "running";
-    openModal(`<h3>${esc(title)}</h3><p class="lead">${done ? "Готово." : "Идёт…"} ${job.items.length}/${job.total}</p>${rows}
+    openModal(`<h3>${esc(title)}</h3><p class="lead">${done ? "Готово." : "Идёт…"} ${jobDone(job)}/${job.total}</p>${rows}
       ${done && consent ? `<div class="alert" style="margin-top:10px">Часть подключений удаляется только через Fabric API: добавьте в Entra разрешение
         <b>Connection.ReadWrite.All</b> (Power BI Service → делегированные), затем «Дать доступ» и повторите.
         <div style="margin-top:8px"><button class="btn sm primary" id="dlConsent">Дать доступ</button></div></div>` : ""}
@@ -1834,9 +1851,9 @@ async function pwdProgress(id) {
     try { job = await api("pbi_job", { job: id }); } catch (e) { return toast(errText(e), true); }
     const rows = job.items.map(it => `<div class="jobrow"><div class="st">${it.ok === null ? "…" : it.ok ? "✓" : "✗"}</div>
       <div style="flex:1">${it.kind === "refresh" ? "обновление" : "пароль"} · <b>${esc(it.name || "")}</b>${it.workspace ? ` <span class="muted">${esc(it.workspace)}</span>` : ""}
-      ${it.ok === false ? `<br><span style="color:var(--bad)">${esc(errText(it.error))}</span>` : it.ok && it.kind === "refresh" ? ` <span class="muted">запущено</span>` : it.ok && it.checked ? ` <span style="color:var(--ok)">шлюз вошёл — пароль верный</span>` : it.ok ? ` <span class="muted">записан (проверить через шлюз не удалось${it.reason ? ": " + esc(it.reason) : ""})</span>` : ""}</div></div>`).join("");
+      ${it.ok === false ? `<br><span style="color:var(--bad)">${esc(errText(it.error))}</span>` : it.ok && it.kind === "refresh" ? ` <span class="muted">в очереди на обновление</span>` : it.ok && it.checked ? ` <span style="color:var(--ok)">шлюз вошёл — пароль верный</span>` : it.ok ? ` <span class="muted">записан (проверить через шлюз не удалось${it.reason ? ": " + esc(it.reason) : ""})</span>` : ""}</div></div>`).join("");
     const done = job.status !== "running";
-    openModal(`<h3>Смена пароля</h3><p class="lead">${done ? (job.status === "done" ? "Готово." : "Готово, но не всё прошло — см. ниже.") : "Идёт…"} ${job.items.length}/${job.total}</p>${rows}
+    openModal(`<h3>Смена пароля</h3><p class="lead">${done ? (job.status === "done" ? "Готово." : "Готово, но не всё прошло — см. ниже.") : "Идёт…"} ${jobDone(job)}/${job.total}</p>${rows}
       <div class="foot"><button class="btn" id="ppNo">${done ? "К подключениям" : "Закрыть"}</button></div>`, true);
     $("#ppNo").onclick = () => connModal();
     if (!done) setTimeout(tick, 1500);
@@ -2527,7 +2544,7 @@ const J = {
   code_pushed: d => `Код отправлен: ветка <b>${esc(d.branch)}</b>${d.sha ? `, коммит ${esc(d.sha.slice(0, 8))} (${d.files} файл.) — ${esc(d.message)}` : ""}`,
   code_pulled: d => `Код подтянут: ${esc((d.old || "").slice(0, 8))} → <b>${esc((d.new || "").slice(0, 8))}</b> (${esc(d.branch)})`,
   config_saved: d => `Сохранены настройки (${esc((d.envs || []).join(", "))})`,
-  pbi_published: d => `Опубликована в Power BI <b>v${esc(d.version)}</b> → «${esc(d.workspace)}»${d.created ? " (создан новый отчёт)" : ""}${d.refresh === "requested" ? "; запущено обновление данных" : ""}`,
+  pbi_published: d => `Опубликована в Power BI <b>v${esc(d.version)}</b> → «${esc(d.workspace)}»${d.created ? " (создан новый отчёт)" : ""}${d.refresh === "requested" ? "; запущено обновление данных" : d.refresh === "queued" ? "; обновление данных поставлено в очередь" : ""}`,
   pbi_linked: d => d.new ? `Power BI: при публикации будет создан новый отчёт в «${esc(d.workspace)}»` : `Привязан к отчёту в Power BI «${esc(d.workspace)}»`,
   pbi_unlinked: () => "Отвязан от Power BI Service",
   pbi_connection_deleted: d => `Удалено подключение Power BI «${esc(d.name || "без имени")}» — ${esc(d.kind || "")} ${esc(d.path || "")}`,

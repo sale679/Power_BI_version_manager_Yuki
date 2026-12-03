@@ -2799,12 +2799,12 @@ def _publish_one(task: dict, item: dict) -> dict:
 
     refreshed = None
     if refresh:
-        item["step"] = "refresh"
-        try:
-            FAB.refresh(ws_id, model_id)
-            refreshed = "requested"
-        except pbi.PbiError as exc:
-            refreshed = {"code": exc.code, "params": exc.params}
+        # Through the queue: one at a time, not inside a restore window.
+        mid = str(model_id).lower()
+        enqueue_refresh([mid], {mid: {
+            "id": mid, "kind": "model", "name": name, "workspace": ws_name,
+            "workspace_id": str(ws_id).lower(), "history": None}})
+        refreshed = "queued"
     with LOCK:
         reg = load_registry()
         e = _entry(reg, rid, env)
@@ -3514,7 +3514,9 @@ def cred_rejected(params: dict) -> bool:
         str(params.get(k) or "") for k in ("error_code", "message"))))
 _INV_FILE_LOCK = threading.Lock()
 _INV_CACHE: dict = {"mtime": None, "data": None}
-_WATCHED: set = set()
+# Watcher generation per item: only the newest watcher of an item counts.
+_WATCH_GEN: dict = {}
+_WATCH_LOCK = threading.Lock()
 # Workspaces of tests and drafts: not "the production" model of a report.
 NOT_PROD_WS = re.compile(r"test|dev|demo|draft|technical|sandbox|тест",
                          re.I)
@@ -3560,25 +3562,48 @@ def _ws_of(m: dict) -> dict:
             "type": "Personal" if m.get("personal") else "Workspace"}
 
 
-def _watch_refresh(m: dict) -> None:
-    """Follow a started refresh until it ends (at most 4 hours)."""
+def _watch_refresh(m: dict, since: Optional[str] = None) -> None:
+    """Follow a started refresh until it ends (at most 4 hours).
+
+    since: when it was started - an older last refresh in the history is
+    the previous one (Service may list the new one a bit later). One
+    watcher per item: a newer start (or a cancel) retires the old one,
+    which then leaves _RUNNING alone.
+    """
     key = m["id"]
-    if key in _WATCHED:
-        return
-    _WATCHED.add(key)
-    _RUNNING.add(key)
+    with _WATCH_LOCK:
+        gen = _WATCH_GEN.get(key, 0) + 1
+        _WATCH_GEN[key] = gen
+        _RUNNING.add(key)
+
+    def current() -> bool:
+        return _WATCH_GEN.get(key) == gen
+
+    started_at = _utc(since) if since else None
+    t0 = time.time()
     try:
-        deadline = time.time() + 4 * 3600
         time.sleep(20)
-        while time.time() < deadline:
+        while current() and time.time() < t0 + 4 * 3600:
             try:
                 hist = FAB.item_history(_ws_of(m), m["kind"], m["id"])
             except pbi.PbiError as exc:
                 log.warning("refresh watch %s: %s", m["name"], exc)
                 time.sleep(60)
                 continue
+            if not current():
+                return
             last = hist.get("last") or {}
             st = str(last.get("status", "")).lower()
+            start = _utc(last.get("start") or "")
+            if started_at and (start is None or
+                               start < started_at - timedelta(minutes=2)):
+                # Service does not list our refresh yet.
+                if time.time() > t0 + 600:
+                    log.warning("refresh of %s not in its history after "
+                                "10 min - not followed", m["name"])
+                    return
+                time.sleep(15)
+                continue
             if st not in ("unknown", "inprogress", "notstarted", ""):
                 _update_inventory_model(key, history=hist)
                 log.info("refresh of %s ended: %s", m["name"],
@@ -3586,11 +3611,25 @@ def _watch_refresh(m: dict) -> None:
                 _notify_safe()
                 return
             time.sleep(30)
+        if current():
+            log.warning("refresh of %s still running after 4 h - not "
+                        "followed", m["name"])
     finally:
-        _WATCHED.discard(key)
+        with _WATCH_LOCK:
+            if current():
+                _WATCH_GEN.pop(key, None)
+                _RUNNING.discard(key)
+                _NOT_WAITED.discard(key)
+        _QUEUE_WAKE.set()
+
+
+def _unwatch(key: str) -> None:
+    """Stop following an item (cancelled): its watcher retires."""
+    with _WATCH_LOCK:
+        _WATCH_GEN.pop(key, None)
         _RUNNING.discard(key)
         _NOT_WAITED.discard(key)
-        _QUEUE_WAKE.set()
+    _QUEUE_WAKE.set()
 
 
 def _claim(mid: str) -> bool:
@@ -3600,12 +3639,14 @@ def _claim(mid: str) -> bool:
         return False
     REFRESH_QUEUE.remove(mid)
     _RUNNING.add(mid)
+    _save_queue()
     return True
 
 
 def _start_refresh(m: dict) -> None:
     """Start a refresh claimed with _claim(); the claim is let go when
     the start fails, otherwise the watcher lets it go at the end."""
+    since = datetime.now(timezone.utc).isoformat(timespec="seconds")
     try:
         FAB.refresh_item(_ws_of(m), m["kind"], m["id"])
     except BaseException:
@@ -3615,13 +3656,14 @@ def _start_refresh(m: dict) -> None:
     try:
         hist = dict(m.get("history") or {})
         hist.pop("queue_error", None)
-        hist["last"] = {"status": "Unknown", "start": now_iso(), "end": None,
+        hist["last"] = {"status": "Unknown", "start": since, "end": None,
                         "type": "ViaApi", "error": "", "error_code": "",
                         "error_path": ""}
         _update_inventory_model(m["id"], history=hist)
     except Exception:  # noqa: BLE001 - the refresh runs anyway
         log.exception("inventory after starting %s", m["name"])
-    threading.Thread(target=_watch_refresh, args=(m,), daemon=True).start()
+    threading.Thread(target=_watch_refresh, args=(m, since),
+                     daemon=True).start()
 
 
 # Refreshes are queued and started one by one (all at once load the
@@ -3634,6 +3676,9 @@ _NOT_WAITED: set = set()
 _QUEUE_LOCK = threading.Lock()
 _QUEUE_WAKE = threading.Event()
 _RUNNING: set = set()
+# Queued models the inventory does not know yet (just published).
+_QUEUE_EXTRA: dict = {}
+QUEUE_FILE = APP_DIR / "pbi_queue.json"
 
 
 def _in_restore_window() -> bool:
@@ -3670,14 +3715,18 @@ def _queue_worker() -> None:
                     if not _claim(mid):
                         # Already running (started by hand): not twice.
                         REFRESH_QUEUE.pop(0)
+                        _save_queue()
                         continue
-                m = {x["id"]: x for x in
-                     (inventory_data() or {}).get("models", [])}.get(mid)
+                m = _queued_model(mid)
                 if m is None:
+                    log.warning("queued refresh of %s dropped: not in the "
+                                "inventory any more", mid)
                     _RUNNING.discard(mid)
                     continue
                 try:
                     _start_refresh(m)
+                    log.info("refresh of %s started by the queue",
+                             m["name"])
                 except (AppError, pbi.PbiError) as exc:
                     log.warning("queued refresh of %s: %s", m["name"], exc)
                     hist = dict(m.get("history") or {})
@@ -3687,16 +3736,55 @@ def _queue_worker() -> None:
             log.exception("refresh queue")
 
 
-def enqueue_refresh(ids: list[str]) -> list[str]:
-    """Add models to the refresh queue; returns the ones added."""
+def enqueue_refresh(ids: list[str],
+                    extra: Optional[dict] = None) -> list[str]:
+    """Add models to the refresh queue; returns the ones added.
+    extra: {id: model} for models the inventory does not know yet
+    (just published)."""
     added = []
     with _QUEUE_LOCK:
+        _QUEUE_EXTRA.update(extra or {})
         for mid in ids:
             if mid not in REFRESH_QUEUE and mid not in _RUNNING:
                 REFRESH_QUEUE.append(mid)
                 added.append(mid)
+        _save_queue()
+    if added:
+        log.info("queued for refresh: %s", ", ".join(
+            (_queued_model(x) or {}).get("name") or x for x in added))
     _QUEUE_WAKE.set()
     return added
+
+
+def _queued_model(mid: str) -> Optional[dict]:
+    m = {x["id"]: x for x in
+         (inventory_data() or {}).get("models", [])}.get(mid)
+    return m or _QUEUE_EXTRA.get(mid)
+
+
+def _save_queue() -> None:
+    """Keep the queue over a restart (call under _QUEUE_LOCK)."""
+    try:
+        write_json(QUEUE_FILE, {"queue": REFRESH_QUEUE,
+                                "paused": QUEUE_PAUSED["on"],
+                                "extra": {k: v for k, v in
+                                          _QUEUE_EXTRA.items()
+                                          if k in REFRESH_QUEUE}})
+    except OSError as exc:
+        log.warning("refresh queue file: %s", exc)
+
+
+def _load_queue() -> None:
+    try:
+        data = load_json(QUEUE_FILE)
+    except (OSError, ValueError):
+        return
+    with _QUEUE_LOCK:
+        REFRESH_QUEUE[:] = [str(x) for x in data.get("queue") or []]
+        QUEUE_PAUSED["on"] = bool(data.get("paused"))
+        _QUEUE_EXTRA.update(data.get("extra") or {})
+    if REFRESH_QUEUE:
+        log.info("refresh queue restored: %d waiting", len(REFRESH_QUEUE))
 
 
 def act_pbi_queue_move(body: dict) -> dict:
@@ -3706,8 +3794,7 @@ def act_pbi_queue_move(body: dict) -> dict:
     mid = str(body.get("id") or "").lower()
     action = str(body.get("action") or "")
     if action == "now":
-        m = {x["id"]: x for x in
-             (inventory_data() or {}).get("models", [])}.get(mid)
+        m = _queued_model(mid)
         if m is None:
             raise AppError("pbi_job_not_found")
         with _QUEUE_LOCK:
@@ -3735,13 +3822,16 @@ def act_pbi_queue_move(body: dict) -> dict:
                 REFRESH_QUEUE.insert(i + 1, mid)
             elif action != "remove":
                 REFRESH_QUEUE.insert(i, mid)
+            _save_queue()
         queue = list(REFRESH_QUEUE)
     return {"queue": queue}
 
 
 def act_pbi_queue_pause(body: dict) -> dict:
     """Pause / resume the queue: nothing new starts while paused."""
-    QUEUE_PAUSED["on"] = bool(body.get("paused"))
+    with _QUEUE_LOCK:
+        QUEUE_PAUSED["on"] = bool(body.get("paused"))
+        _save_queue()
     _QUEUE_WAKE.set()
     return {"paused": QUEUE_PAUSED["on"]}
 
@@ -3768,8 +3858,7 @@ def act_pbi_running(body: dict) -> dict:
     except pbi.PbiError as exc:
         if exc.code == "pbi_nothing_running":
             # Already over: the watcher / next reading shows the result.
-            _RUNNING.discard(mid)
-            _NOT_WAITED.discard(mid)
+            _unwatch(mid)
             if action == "pause":
                 enqueue_refresh([mid])
             _QUEUE_WAKE.set()
@@ -3781,8 +3870,7 @@ def act_pbi_running(body: dict) -> dict:
                 from None
         else:
             raise
-    _RUNNING.discard(mid)
-    _NOT_WAITED.discard(mid)
+    _unwatch(mid)
     hist = dict(m.get("history") or {})
     last = dict(hist.get("last") or {})
     last.update(status="Cancelled", end=now_iso())
@@ -3797,6 +3885,7 @@ def act_pbi_running(body: dict) -> dict:
 def act_pbi_queue_clear(body: dict) -> dict:
     with _QUEUE_LOCK:
         REFRESH_QUEUE.clear()
+        _save_queue()
     return {}
 
 
@@ -4106,19 +4195,17 @@ def _resume_watches() -> None:
             continue
         start = _utc(last.get("start") or "")
         if start and (datetime.now(timezone.utc) - start).total_seconds()                 < 4 * 3600:
-            threading.Thread(target=_watch_refresh, args=(m,),
+            # Counted as running at once: the queue must not start
+            # another one next to it right after the restart.
+            _RUNNING.add(m["id"])
+            threading.Thread(target=_watch_refresh,
+                             args=(m, last.get("start")),
                              daemon=True).start()
 
 
 def _inventory_timer() -> None:
     """Re-read the inventory now and then while signed in."""
-    time.sleep(20)
-    if AUTH.status()["signed_in"]:
-        try:
-            _resume_watches()
-        except Exception:  # noqa: BLE001 - only a convenience
-            log.exception("resume refresh watches")
-    time.sleep(70)
+    time.sleep(90)
     while True:
         minutes = int(CONFIG.get("inventory_minutes") or 30)
         # Mornings (refreshes by schedule, alerts until 10:00): 15 min.
@@ -4711,6 +4798,11 @@ def main() -> None:
     # before the page asks for it (after the one-time hash migration).
     threading.Thread(target=_warm_up, daemon=True).start()
     threading.Thread(target=_inventory_timer, daemon=True).start()
+    _load_queue()
+    try:
+        _resume_watches()
+    except Exception:  # noqa: BLE001 - only a convenience
+        log.exception("resume refresh watches")
     threading.Thread(target=_queue_worker, daemon=True).start()
     log.info("started %s on %s", __version__, url)
     if "--no-browser" not in sys.argv:

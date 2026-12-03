@@ -146,7 +146,11 @@ class PbiServiceTest(unittest.TestCase):
         self.assertEqual(item["version"], "1.0")
         self.assertTrue(item["verify"]["same"])
         self.assertEqual(self.fab.calls[0], ("create", "SemanticModel"))
-        self.assertEqual(len(self.fab.refreshed), 1)
+        # Refresh goes through the queue (one at a time, restore windows).
+        self.assertEqual(item.get("refresh"), "queued")
+        self.assertEqual(len(rm.REFRESH_QUEUE), 1)
+        rm.REFRESH_QUEUE.clear()
+        rm._QUEUE_EXTRA.clear()
         svc = self.svc()
         self.assertTrue(svc["linked"])
         self.assertTrue(svc["local_same"])
