@@ -248,6 +248,18 @@ input[disabled] { opacity: .6; }
 .verbox { display: flex; gap: 8px; align-items: center; }
 .verbox input { width: 120px !important; font-size: 18px; font-weight: 700; }
 .foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; align-items: center; }
+/* Header and buttons of a window stay in place while its content scrolls. */
+.modal > h3.mhead {
+  position: sticky; top: -22px; z-index: 5; background: var(--panel);
+  margin: -22px -24px 4px; padding: 18px 56px 10px 24px; border-bottom: 1px solid transparent;
+}
+.modal.scrolled > h3.mhead { border-bottom-color: var(--line); }
+.mclose {
+  position: absolute; right: 14px; top: 12px; width: 32px; height: 32px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--muted); font-size: 22px; line-height: 1; cursor: pointer;
+}
+.mclose:hover { background: var(--panel-2); color: var(--text); }
+.modal .foot { position: sticky; bottom: -22px; z-index: 5; background: var(--panel); margin: 18px -24px -22px; padding: 12px 24px 16px; border-top: 1px solid var(--line); }
 .field label.tgt, .tgt {
   display: grid; grid-template-columns: 22px 1fr; gap: 10px; align-items: start;
   border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; cursor: pointer;
@@ -2071,12 +2083,26 @@ function renderJournal() {
 
 /* ---------- modals ---------- */
 function openModal(html, wide) {
-  $("#modal").className = "modal" + (wide ? " wide" : "");
-  $("#modal").innerHTML = html; $("#veil").classList.add("show");
+  const m = $("#modal");
+  const again = $("#veil").classList.contains("show") && m.classList.contains("wide") === !!wide;
+  const top = again ? m.scrollTop : 0;
+  m.className = "modal" + (wide ? " wide" : "");
+  m.innerHTML = html; $("#veil").classList.add("show");
+  const h = m.querySelector("h3");
+  if (h && h === m.firstElementChild) {
+    h.classList.add("mhead");
+    h.insertAdjacentHTML("beforeend", `<button class="mclose" title="Закрыть (Esc или клик вне окна)" aria-label="Закрыть">×</button>`);
+    h.querySelector(".mclose").onclick = dismissModal;
+  }
+  m.scrollTop = top;
 }
-function closeModal() { $("#veil").classList.remove("show"); }
-$("#veil").addEventListener("mousedown", ev => { if (ev.target.id === "veil" && !$("#modal").classList.contains("wide")) closeModal(); });
-document.addEventListener("keydown", ev => { if (ev.key === "Escape") { closeModal(); $("#drawer").classList.remove("show"); $("#pickPop").classList.remove("show"); } });
+function closeModal() { $("#veil").classList.remove("show"); clearTimeout(CONN.timer); clearTimeout(NTIMER); }
+/* Closed by a click outside the window, the × in its header or Esc;
+   background jobs (publishing, refresh, password) keep running. */
+function dismissModal() { closeModal(); load(); }
+$("#veil").addEventListener("mousedown", ev => { if (ev.target.id === "veil") dismissModal(); });
+$("#modal").addEventListener("scroll", () => $("#modal").classList.toggle("scrolled", $("#modal").scrollTop > 4), { passive: true });
+document.addEventListener("keydown", ev => { if (ev.key === "Escape") { if ($("#veil").classList.contains("show")) dismissModal(); $("#drawer").classList.remove("show"); $("#pickPop").classList.remove("show"); } });
 
 function confirmBox(title, html, okText) {
   return new Promise(res => {
