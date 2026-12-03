@@ -3085,11 +3085,19 @@ def _inv_item(kind: str, ws: dict, it: dict) -> dict:
          "personal": str(ws.get("type", "")).lower() == "personal",
          "owner": it.get("configuredBy") or "",
          "refreshable": bool(it.get("isRefreshable", True)),
+         "created": it.get("createdDate") or "",
          "sources": [], "history": None, "schedule": None, "errors": []}
     try:
         m["sources"] = FAB.item_sources(ws, kind, m["id"])
     except pbi.PbiError as exc:
         m["errors"].append(_perr(exc))
+    if kind == "dataflow":
+        # None: not known which dataflows it reads.
+        m["upstream"] = None
+        try:
+            m["upstream"] = FAB.dataflow_upstream(ws, m["id"])
+        except pbi.PbiError as exc:
+            log.info("upstream dataflows of %s: %s", m["name"], exc)
     try:
         if kind == "dataflow":
             m["history"] = FAB.dataflow_history(ws, m["id"])
@@ -3132,6 +3140,8 @@ def _service_part(out: dict) -> tuple[list, list, dict]:
         return conns, models, ws_names
     items = []
     readers: dict = {}
+    # Workspaces where it is not known who reads the dataflows.
+    unknown_ws: set = set()
     for i, ws in enumerate(wss):
         name = ws.get("displayName") or ""
         ws_names[str(ws.get("id", "")).lower()] = name
@@ -3143,6 +3153,7 @@ def _service_part(out: dict) -> tuple[list, list, dict]:
                     str(x.get("datasetObjectId")).lower())
         except pbi.PbiError as exc:
             log.info("dataflow readers of %s: %s", name, exc)
+            unknown_ws.add(str(ws.get("id", "")).lower())
         for kind, getter in (("model", FAB.datasets),
                              ("dataflow", FAB.dataflows)):
             try:
@@ -3157,8 +3168,17 @@ def _service_part(out: dict) -> tuple[list, list, dict]:
             models.append(fut.result())
             _inv_step("модели и потоки данных", n, len(items))
     for m in models:
+        if m["kind"] != "dataflow":
+            continue
+        if m.get("upstream") is None:
+            unknown_ws.add(m["workspace_id"])
+        for up in m.get("upstream") or ():
+            readers.setdefault(up, set()).add(m["id"])
+    for m in models:
         if m["kind"] == "dataflow":
-            m["read_by"] = sorted(readers.get(m["id"], ()))
+            # None: readers not known - such a dataflow is never «old».
+            m["read_by"] = (None if m["workspace_id"] in unknown_ws
+                            else sorted(readers.get(m["id"], ())))
     return conns, models, ws_names
 
 
@@ -3355,14 +3375,21 @@ def _inventory_scan() -> None:
 
 def _keep_known_history(out: dict) -> None:
     """Service gives only the last 10-30 refreshes: keep the last success
-    and the oldest attempt seen by earlier scans (for the «old» rule)."""
+    and the oldest attempt seen by earlier scans (for the «old» rule).
+    History not read this time (API error): the one of the last scan.
+    "first_seen": the first scan that saw the item."""
     try:
-        prev = {m["id"]: m.get("history") or {}
-                for m in (load_json(INVENTORY_FILE).get("models") or [])}
+        prev = {m["id"]: m for m in
+                (load_json(INVENTORY_FILE).get("models") or [])}
     except (OSError, ValueError):
-        return
+        prev = {}
     for m in out.get("models", []):
-        hist, old = m.get("history"), prev.get(m["id"])
+        pm = prev.get(m["id"]) or {}
+        m["first_seen"] = pm.get("first_seen") or out.get("date")
+        hist, old = m.get("history"), pm.get("history")
+        if hist is None and old and m.get("errors"):
+            m["history"] = old
+            continue
         if not hist or not old:
             continue
         if not hist.get("last_ok") and old.get("last_ok"):
@@ -3398,6 +3425,7 @@ def _inventory_payload() -> dict:
     with _QUEUE_LOCK:
         queue = list(REFRESH_QUEUE)
     return {"state": state, "data": data, "auth": AUTH.status(),
+            "old": sorted(old_ids(data)), "stale_days": STALE_DAYS,
             "queue": queue, "running": sorted(_RUNNING),
             "not_waited": sorted(_NOT_WAITED & _RUNNING),
             "paused": QUEUE_PAUSED["on"],
@@ -3463,6 +3491,16 @@ def inventory_brief() -> dict:
 # logged, stored or returned.
 
 CRED_ERROR = "DM_GWPipeline_Gateway_InvalidConnectionCredentials"
+# Gateway answers that mean the login / password itself was not accepted
+# (not: gateway or data source unreachable, timeout).
+CRED_REJECTED = re.compile(
+    r"InvalidConnectionCredentials|Impersonation|Login failed|"
+    r"password|credential|учетн|учётн|парол", re.I)
+
+
+def cred_rejected(params: dict) -> bool:
+    return bool(CRED_REJECTED.search(" ".join(
+        str(params.get(k) or "") for k in ("error_code", "message"))))
 _INV_FILE_LOCK = threading.Lock()
 _INV_CACHE: dict = {"mtime": None, "data": None}
 _WATCHED: set = set()
@@ -3544,15 +3582,34 @@ def _watch_refresh(m: dict) -> None:
         _QUEUE_WAKE.set()
 
 
+def _claim(mid: str) -> bool:
+    """Take a model from the queue for a start (call under _QUEUE_LOCK).
+    False when it is not waiting there any more: started or removed."""
+    if mid not in REFRESH_QUEUE or mid in _RUNNING:
+        return False
+    REFRESH_QUEUE.remove(mid)
+    _RUNNING.add(mid)
+    return True
+
+
 def _start_refresh(m: dict) -> None:
-    FAB.refresh_item(_ws_of(m), m["kind"], m["id"])
-    _RUNNING.add(m["id"])
-    hist = dict(m.get("history") or {})
-    hist.pop("queue_error", None)
-    hist["last"] = {"status": "Unknown", "start": now_iso(), "end": None,
-                    "type": "ViaApi", "error": "", "error_code": "",
-                    "error_path": ""}
-    _update_inventory_model(m["id"], history=hist)
+    """Start a refresh claimed with _claim(); the claim is let go when
+    the start fails, otherwise the watcher lets it go at the end."""
+    try:
+        FAB.refresh_item(_ws_of(m), m["kind"], m["id"])
+    except BaseException:
+        _RUNNING.discard(m["id"])
+        _QUEUE_WAKE.set()
+        raise
+    try:
+        hist = dict(m.get("history") or {})
+        hist.pop("queue_error", None)
+        hist["last"] = {"status": "Unknown", "start": now_iso(), "end": None,
+                        "type": "ViaApi", "error": "", "error_code": "",
+                        "error_path": ""}
+        _update_inventory_model(m["id"], history=hist)
+    except Exception:  # noqa: BLE001 - the refresh runs anyway
+        log.exception("inventory after starting %s", m["name"])
     threading.Thread(target=_watch_refresh, args=(m,), daemon=True).start()
 
 
@@ -3598,10 +3655,15 @@ def _queue_worker() -> None:
                     if not REFRESH_QUEUE or busy >= parallel \
                             or QUEUE_PAUSED["on"] or _in_restore_window():
                         break
-                    mid = REFRESH_QUEUE.pop(0)
+                    mid = REFRESH_QUEUE[0]
+                    if not _claim(mid):
+                        # Already running (started by hand): not twice.
+                        REFRESH_QUEUE.pop(0)
+                        continue
                 m = {x["id"]: x for x in
                      (inventory_data() or {}).get("models", [])}.get(mid)
                 if m is None:
+                    _RUNNING.discard(mid)
                     continue
                 try:
                     _start_refresh(m)
@@ -3638,8 +3700,10 @@ def act_pbi_queue_move(body: dict) -> dict:
         if m is None:
             raise AppError("pbi_job_not_found")
         with _QUEUE_LOCK:
-            if mid in REFRESH_QUEUE:
-                REFRESH_QUEUE.remove(mid)
+            claimed = _claim(mid)
+        if not claimed:
+            # The queue started it a moment ago (or it was removed).
+            raise AppError("pbi_queue_gone")
         try:
             _start_refresh(m)
         except (AppError, pbi.PbiError):
@@ -3771,12 +3835,13 @@ def act_pbi_set_password(body: dict) -> dict:
                       "name": c.get("name") or c.get("path")})
     if body.get("refresh"):
         by_id = {m["id"]: m for m in data.get("models", [])}
+        old = old_ids(data)
         seen = set()
         for cid in ids:
             for m in data.get("models", []):
                 last = (m.get("history") or {}).get("last") or {}
                 if last.get("error_code") != CRED_ERROR or m["id"] in seen \
-                        or set_aside(m):
+                        or set_aside(m) or m["id"] in old:
                     continue
                 if any(s.get("connection_id") == cid for s in m["sources"]):
                     seen.add(m["id"])
@@ -3785,7 +3850,7 @@ def act_pbi_set_password(body: dict) -> dict:
                                   "workspace": m["workspace"]})
     AUTH.token("pbi")
     keys: dict = {}
-    state = {"password_failed": False}
+    state = {"password_failed": False, "rejected_by": ""}
     secret = gateway_crypto.credentials_json(username, password)
 
     def worker(task: dict, item: dict) -> dict:
@@ -3794,6 +3859,10 @@ def act_pbi_set_password(body: dict) -> dict:
                 raise AppError("pwd_refresh_skipped")
             enqueue_refresh([task["model"]])
             return {"queued": True}
+        if state["rejected_by"]:
+            # A wrong password would break every other connection too.
+            raise AppError("pwd_skipped_rejected",
+                           connection=state["rejected_by"])
         c = conns[task["connection"]]
         try:
             gid = c["gateway_id"]
@@ -3816,13 +3885,16 @@ def act_pbi_set_password(body: dict) -> dict:
             FAB.datasource_status(gid, c["id"])
         except pbi.PbiError as exc:
             code = str(exc.params.get("error_code") or "")
-            if exc.params.get("status") == 400 and code.startswith("DM_"):
+            if exc.params.get("status") == 400 and cred_rejected(exc.params):
                 state["password_failed"] = True
+                state["rejected_by"] = task["name"]
                 log.warning("connection %s rejects the new credentials: %s",
                             task["name"], code)
                 raise AppError("pwd_rejected", reason=code) from None
+            # Gateway or server unreachable, timeout: says nothing about
+            # the password - written, not checked.
             log.warning("status of connection %s: %s", task["name"], exc)
-            return {"checked": False}
+            return {"checked": False, "reason": code or exc.code}
         return {"checked": True}
 
     return _job_start("password", tasks, worker)
@@ -4235,24 +4307,36 @@ def on_demand(m: dict) -> bool:
     return bool(sch) and sch.get("enabled") is False
 
 
-# Old: not refreshed successfully for STALE_DAYS (or never, the last try
-# that long ago). A dataflow read by a model that is not old is never
-# old. Same rule as oldIds() in the UI (tab «Старые»).
+# Old: not refreshed successfully for STALE_DAYS (or never, and created /
+# first seen that long ago). A dataflow read by a model or dataflow that
+# is not old is never old; nor one whose readers are not known. The UI
+# takes the list from the server ("old" of the inventory, tab «Старые»).
 STALE_DAYS = 60
+# A dataflow nobody reads that fails in all the history Service gives
+# (10 tries) is old once it has been failing this long.
+FAILING_DAYS = 14
+
+
+def _days_ago(stamp_: Optional[str], now: datetime) -> Optional[float]:
+    when = _utc(stamp_) if stamp_ else None
+    return None if when is None else (now - when).total_seconds() / 86400
 
 
 def _self_old(m: dict, now: datetime) -> bool:
     if m.get("refreshable") is False:
         return False
-    hist = m.get("history") or {}
+    hist = m.get("history")
+    if hist is None:
+        # History not read (API error): not known, not old.
+        return False
     last = hist.get("last") or {}
     if str(last.get("status") or "").lower() in ("unknown", "inprogress",
                                                   "notstarted"):
         return False
-    ref = hist.get("last_ok") or hist.get("first") or last.get("start") \
-        or last.get("end")
-    when = _utc(ref) if ref else None
-    return when is None or (now - when).days >= STALE_DAYS
+    age = _days_ago(hist.get("last_ok") or hist.get("first")
+                    or last.get("start") or last.get("end")
+                    or m.get("created") or m.get("first_seen"), now)
+    return age is not None and age >= STALE_DAYS
 
 
 def old_ids(data: Optional[dict]) -> set:
@@ -4262,17 +4346,22 @@ def old_ids(data: Optional[dict]) -> set:
     alive = {m["id"] for m in models if not _self_old(m, now)}
     old = set()
     for m in models:
-        read = any(r in alive for r in m.get("read_by") or ())
+        flow = m.get("kind") == "dataflow"
+        readers = m.get("read_by")
+        if flow and readers is None:
+            continue
+        read = any(r in alive for r in readers or ())
         if m["id"] in alive:
             # A dataflow failing in all the history Service gives (10
-            # tries) that no live model reads: not wanted any more.
+            # tries) for a while that nothing alive reads: not wanted.
             hist = m.get("history") or {}
-            if m.get("kind") == "dataflow" and not read \
-                    and not hist.get("last_ok") \
-                    and int(hist.get("n") or 0) >= 10:
+            failing = _days_ago(hist.get("first"), now)
+            if flow and not read and not hist.get("last_ok") \
+                    and int(hist.get("n") or 0) >= 10 \
+                    and failing is not None and failing >= FAILING_DAYS:
                 old.add(m["id"])
             continue
-        if m.get("kind") == "dataflow" and read:
+        if flow and read:
             continue
         old.add(m["id"])
     return old

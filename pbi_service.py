@@ -724,6 +724,17 @@ class Fabric:
             audience="pbi")
         return (data or {}).get("value") or []
 
+    def dataflow_upstream(self, ws: dict, item: str) -> list[str]:
+        """Ids of the dataflows a dataflow reads (linked entities)."""
+        if not self._group(ws):
+            return []
+        _, _, data = self._call(
+            "GET", f"{self._group(ws)}/dataflows/{item}/upstreamDataflows",
+            audience="pbi")
+        return [str(d.get("targetDataflowId") or "").lower()
+                for d in (data or {}).get("value") or []
+                if d.get("targetDataflowId")]
+
     def item_sources(self, ws: dict, kind: str, item: str) -> list[dict]:
         """Data sources of a dataset or dataflow: [{type, path, ...}]."""
         coll = "datasets" if kind == "model" else "dataflows"

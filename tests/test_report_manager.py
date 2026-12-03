@@ -483,28 +483,44 @@ class OldItemsTest(unittest.TestCase):
             .strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def item(self, mid, kind="model", ok=None, first=None, n=1,
-             status="Failed", read_by=None, refreshable=True):
+             status="Failed", read_by=(), refreshable=True):
         last = {"status": status, "start": first or ok, "end": first or ok}
         m = {"id": mid, "kind": kind, "refreshable": refreshable,
              "history": {"last": last, "last_ok": ok, "first": first,
                          "n": n}}
-        if read_by is not None:
-            m["read_by"] = read_by
+        if kind == "dataflow":
+            m["read_by"] = None if read_by is None else list(read_by)
         return m
 
     def test_rule(self):
         data = {"models": [
             self.item("fresh", ok=self.ago(3), status="Completed"),
             self.item("stale", ok=self.ago(90), status="Completed"),
-            self.item("never", first=None),
+            dict(self.item("never", first=None), created=self.ago(90)),
+            # never refreshed, published recently
+            dict(self.item("new_model", first=None), created=self.ago(3)),
+            # never refreshed, date of creation not known
+            self.item("never_unknown", first=None),
+            # history not read in this scan (API error)
+            {"id": "no_history", "kind": "model", "refreshable": True,
+             "history": None, "errors": [{"code": "pbi_http"}]},
             self.item("live_query", first=None, refreshable=False),
             self.item("running", first=self.ago(200), status="Unknown"),
             # old dataflow, but a live model reads it
             self.item("df_read", "dataflow", ok=self.ago(100),
                       read_by=["fresh"]),
-            # failing in all 10 tries, nobody alive reads it
-            self.item("df_dead", "dataflow", first=self.ago(9), n=10,
+            # failing in all 10 tries for 20 days, nobody alive reads it
+            self.item("df_dead", "dataflow", first=self.ago(20), n=10,
                       read_by=["stale"]),
+            # 10 failed tries, but only 2 days of them - too early
+            self.item("df_fresh_fail", "dataflow", first=self.ago(2),
+                      n=10, read_by=[]),
+            # readers not known (API error): never old
+            self.item("df_unknown", "dataflow", ok=self.ago(100),
+                      read_by=None),
+            # another dataflow reads it
+            self.item("df_linked", "dataflow", ok=self.ago(100),
+                      read_by=["df_new"]),
             # failing recently, a live model reads it
             self.item("df_fail_read", "dataflow", first=self.ago(9), n=10,
                       read_by=["fresh"]),
@@ -513,6 +529,75 @@ class OldItemsTest(unittest.TestCase):
         ]}
         self.assertEqual(rm.old_ids(data),
                          {"stale", "never", "df_dead"})
+
+    def test_history_kept_when_not_read(self):
+        prev = {"models": [{"id": "a", "first_seen": "2026-01-01T00:00:00Z",
+                            "history": {"last_ok": "2026-11-30T00:00:00Z",
+                                        "first": "2026-11-01T00:00:00Z",
+                                        "n": 5}}]}
+        out = {"date": "2026-12-03T00:00:00Z", "models": [
+            {"id": "a", "history": None, "errors": [{"code": "pbi_http"}]},
+            {"id": "b", "history": None, "errors": []}]}
+        base = Path(tempfile.mkdtemp())
+        saved = rm.INVENTORY_FILE
+        try:
+            rm.INVENTORY_FILE = base / "inv.json"
+            rm.write_json(rm.INVENTORY_FILE, prev)
+            rm._keep_known_history(out)
+        finally:
+            rm.INVENTORY_FILE = saved
+            shutil.rmtree(base, ignore_errors=True)
+        a, b = out["models"]
+        self.assertEqual(a["history"]["last_ok"], "2026-11-30T00:00:00Z")
+        self.assertEqual(a["first_seen"], "2026-01-01T00:00:00Z")
+        self.assertEqual(b["first_seen"], "2026-12-03T00:00:00Z")
+
+
+class QueueClaimTest(unittest.TestCase):
+    """A queued refresh is started once: by the queue or by «▶ сейчас»."""
+
+    def setUp(self):
+        rm.REFRESH_QUEUE[:] = ["a"]
+        rm._RUNNING.clear()
+
+    def tearDown(self):
+        rm.REFRESH_QUEUE.clear()
+        rm._RUNNING.clear()
+
+    def test_claim_once(self):
+        with rm._QUEUE_LOCK:
+            self.assertTrue(rm._claim("a"))
+            self.assertFalse(rm._claim("a"))
+        self.assertEqual(rm.REFRESH_QUEUE, [])
+        self.assertIn("a", rm._RUNNING)
+
+    def test_failed_start_lets_go(self):
+        with rm._QUEUE_LOCK:
+            rm._claim("a")
+
+        class Boom:
+            def refresh_item(self, *a):
+                raise rm.pbi.PbiError("pbi_http", status=400)
+        saved = rm.FAB
+        rm.FAB = Boom()
+        try:
+            with self.assertRaises(rm.pbi.PbiError):
+                rm._start_refresh({"id": "a", "name": "a", "kind": "model",
+                                   "workspace_id": "w"})
+        finally:
+            rm.FAB = saved
+        self.assertNotIn("a", rm._RUNNING)
+
+
+class CredRejectedTest(unittest.TestCase):
+    def test_codes(self):
+        self.assertTrue(rm.cred_rejected({"error_code": rm.CRED_ERROR}))
+        self.assertTrue(rm.cred_rejected(
+            {"error_code": "DM_GWPipeline_Gateway_DataSourceAccessError",
+             "message": "Login failed for user 'x'"}))
+        self.assertFalse(rm.cred_rejected(
+            {"error_code": "DM_GWPipeline_Client_GatewayUnreachable",
+             "message": "The gateway is unreachable"}))
 
 
 if __name__ == "__main__":
