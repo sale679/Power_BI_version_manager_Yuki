@@ -581,6 +581,11 @@ const ERR = {
   cancel_not_supported: p => `Power BI не дал отменить обновление модели: на Pro отмена через API не поддерживается (только Premium). Можно нажать «не ждать» — очередь пойдёт дальше, а Service доделает его сам. ${p.detail ? "(" + p.detail + ")" : ""}`,
   pbi_nothing_running: "Обновление уже закончилось.",
   pwd_incomplete: "Укажите логин, пароль и хотя бы одно подключение.",
+  pwd_rejected: p => /Impersonation/i.test(p.reason || "")
+    ? "Записан, но шлюз не смог войти этой Windows-учёткой: пароль неверный или истёк, либо учётка заблокирована."
+    : /InvalidConnectionCredentials/i.test(p.reason || "")
+      ? "Записан, но шлюз не принял: неверный логин или пароль."
+      : "Записан, но шлюз не смог подключиться: " + (p.reason || ""),
   pwd_bad_connection: "Это подключение нельзя поменять через API (не шлюз YK-10) — обновите список подключений.",
   pwd_refresh_skipped: "Пропущено: смена пароля не прошла.",
   pbi_no_gateway_key: "Service не отдал ключ шлюза — нужны права администратора шлюза.",
@@ -675,7 +680,8 @@ async function load(spin) {
     if (!r.ok) throw data;
     S = data; render();
   } catch (e) {
-    toast(e.code ? errText(e) : "Приложение не отвечает — запустите его снова.", true);
+    console.error(e);
+    toast(e.code ? errText(e) : e instanceof TypeError && /fetch|network/i.test(e.message) ? "Приложение не отвечает — запустите его снова." : "Ошибка страницы: " + (e && e.message || e) + (e && e.stack ? " — " + String(e.stack).split("\n").slice(1, 4).map(s => s.trim().replace(/https?:\/\/[^/]+\//, "")).join(" ← ") : ""), true);
   } finally { $("#refIcon").classList.remove("spin"); }
 }
 
@@ -1183,7 +1189,7 @@ function usedList(list) {
 }
 
 function connTab(d) {
-  const rows = d.connections.filter(c => (!CONN.onlyBad || c.status === "unused" || (c.failing || []).some(f => f.exact))
+  const rows = d.connections.filter(c => !oldConn(c) && (!CONN.onlyBad || c.status === "unused" || (c.failing || []).some(f => f.exact))
     && connMatch(c.name, c.path, c.gateway, c.kind, ...c.used_by.map(u => u.name))).map(c => {
     const [cls, txt] = CONN_ST[c.status] || ["s-wait", c.status];
     const lg = c.log;
@@ -1217,14 +1223,14 @@ function connTab(d) {
 }
 
 function modelsTab(d) {
-  const ms = d.models.filter(m => connMatch(m.name, m.workspace, m.report, ...m.sources.map(s => s.path))
+  const ms = d.models.filter(m => !isOld(m) && connMatch(m.name, m.workspace, m.report, ...m.sources.map(s => s.path))
     && (!CONN.kind || (fixFor(m) || {}).kind === CONN.kind)).map(m => {
     const [cls, txt, det] = modelState(m);
     return { m, cls, txt, det, bad: cls === "s-bad" || cls === "s-warn" };
   }).filter(x => !CONN.onlyBad || x.bad);
   const rows = ms.map(({ m, cls, txt, det }) => {
     const last = (m.history || {}).last;
-    return `<tr><td><a href="${esc(modelUrl(m))}" target="_blank" rel="noopener"><b>${esc(m.name)}</b></a>${m.kind === "dataflow" ? ` <span class="muted">поток данных</span>` : ""}${onDemand(m) ? ` <span class="pill" title="Автообновление выключено — обновляется по запросу">по запросу</span>` : ""}
+    return `<tr><td><a href="${esc(modelUrl(m))}" target="_blank" rel="noopener"><b>${esc(m.name)}</b></a>${m.kind === "dataflow" ? ` <span class="muted">поток данных</span>` : ""}${onDemand(m) ? ` <span class="pill" title="Автообновление выключено — обновляется по запросу">по запросу</span>` : testWs(m) ? ` <span class="pill" title="Тестовая рабочая область — ошибка обновления здесь не считается ошибкой">тест</span>` : ""}
         <div class="muted">${esc(m.personal ? "Моя рабочая область" : m.workspace)}${m.report && m.report !== m.name ? ` · в программе: ${esc(m.report)}` : ""}</div></td>
       <td><span class="st ${cls}">${txt}</span>${det ? `<div class="muted cerr">${esc(det)}</div>` : ""}${(m.errors || []).length ? `<div class="muted cerr">${esc(m.errors.map(errText).join("; "))}</div>` : ""}
         ${(() => { const f = fixFor(m); return f ? `<div class="muted cerr" style="margin-top:4px">что сделать: <b>${esc(f.title)}</b></div>${fixButtons(m, f)}`
@@ -1235,7 +1241,7 @@ function modelsTab(d) {
   }).join("");
   const hidden = (d.hidden_models || []).filter(h => connMatch(h.workspace, h.report, ...(h.tables || []), ...(h.sources || [])))
     .filter(h => !CONN.onlyBad || (h.refresh && h.refresh.last_failed));
-  const nbad = d.models.filter(m => !onDemand(m) && ["s-bad", "s-warn"].includes(modelState(m)[0])).length
+  const nbad = d.models.filter(m => !aside(m) && ["s-bad", "s-warn"].includes(modelState(m)[0])).length
     + (d.hidden_models || []).filter(h => h.refresh && h.refresh.last_failed).length;
   return `<div class="nt-actions" style="margin:0 0 10px">
       <input type="search" id="cnQ" placeholder="Поиск: модель, рабочая область, источник" value="${esc(CONN.q)}" style="flex:1;min-width:200px">
@@ -1262,7 +1268,7 @@ function queueBox(d) {
   const nw = new Set(CONN.notWaited || []);
   const since = id => { const m = byId.get(id); const l = ((m || {}).history || {}).last || {}; return l.start ? ` <span class="muted">с ${shortDT(l.start)}</span>` : ""; };
   return `<div class="qbox"><div class="qhead">Идёт ${run.length}, ждут ${q.length}.
-      <span class="muted grow">${CONN.paused ? "<b>Пауза</b> — новые не начинаются." : CONN.window ? "Сейчас окно restore Yuki-BI — следующие начнутся после него." : "Следующее начнётся, когда закончится текущее."}</span>
+      <span class="muted grow">${CONN.paused ? "<b>Пауза</b> — новые не начинаются." : CONN.window ? `<b>Ждёт до ${esc(CONN.windowUntil || "конца окна")}</b>: сейчас восстанавливается база Yuki-BI, запрос к ней оборвётся. Модель, которая Yuki-BI не читает, можно запустить кнопкой «▶ сейчас».` : run.length ? "Следующее начнётся, когда закончится текущее." : q.length ? "Начнётся в течение 15 секунд." : ""}</span>
       <button class="btn sm" id="cnQPause">${CONN.paused ? "▶ Продолжить" : "⏸ Пауза очереди"}</button>
       ${q.length ? `<button class="btn sm" id="cnQClear">Очистить</button>` : ""}</div>
     ${run.map(id => `<div class="qrow"><span class="st s-run">идёт</span><span class="grow">${label(id)}${since(id)}${nw.has(id) ? ` <span class="muted">· очередь не ждёт</span>` : ""}</span>
@@ -1270,6 +1276,7 @@ function queueBox(d) {
       <button class="ibtn" data-qrun="cancel" data-qid="${esc(id)}" title="Отменить обновление">✕ отменить</button>
       ${nw.has(id) ? "" : `<button class="ibtn" data-qrun="nowait" data-qid="${esc(id)}" title="Очередь пойдёт дальше, а Service доделает это обновление сам">не ждать</button>`}</div>`).join("")}
     ${q.map((id, i) => `<div class="qrow"><span class="qn">${i + 1}</span><span class="grow">${label(id)}</span>
+      <button class="ibtn" data-qmv="now" data-qid="${esc(id)}" title="Запустить сразу, не дожидаясь очереди${CONN.window ? " и конца окна restore Yuki-BI" : ""}">▶ сейчас</button>
       <button class="ibtn" data-qmv="first" data-qid="${esc(id)}" title="Обновить первым" ${i === 0 ? "disabled" : ""}>⤒ первым</button>
       <button class="ibtn" data-qmv="up" data-qid="${esc(id)}" title="Выше" ${i === 0 ? "disabled" : ""}>↑</button>
       <button class="ibtn" data-qmv="down" data-qid="${esc(id)}" title="Ниже" ${i === q.length - 1 ? "disabled" : ""}>↓</button>
@@ -1279,6 +1286,8 @@ function queueBox(d) {
 const CONN_SECTIONS = [
   ["fix", "Что исправить", "ошибки и что нажать"],
   ["queue", "Очередь обновлений", "что идёт, что ждёт"],
+  ["aside", "Тест и без расписания", "не ошибки, по запросу"],
+  ["old", "Старые", "не обновлялись 2+ месяца"],
   ["models", "Обновления моделей", "состояние, расписание"],
   ["conns", "Подключения", "кто использует, лишние"],
   ["usage", "Использование отчётов", "что открывают чаще"]
@@ -1323,19 +1332,24 @@ async function loadUsage(force) {
 }
 
 function connCounts(d) {
-  const fix = d.models.filter(m => !onDemand(m) && fixFor(m)).length + d.connections.filter(c => c.status === "unused").length;
-  const prob = d.models.filter(m => ["s-bad", "s-warn"].includes(modelState(m)[0])).length;
+  const fix = d.models.filter(m => !aside(m) && fixFor(m)).length + d.connections.filter(c => c.status === "unused").length;
+  const prob = d.models.filter(m => !aside(m) && ["s-bad", "s-warn"].includes(modelState(m)[0])).length;
+  const nAside = d.models.filter(m => !isOld(m) && m.refreshable !== false && (m.history || {}).last && (testWs(m) || onDemand(m))).length;
+  const nOld = (CONN.old ? CONN.old.size : 0) + d.connections.filter(oldConn).length;
   return {
     fix: fix ? [fix, true] : null,
     queue: (CONN.queue || []).length + (CONN.running || []).length ? [(CONN.running || []).length + "/" + (CONN.queue || []).length, false] : null,
-    models: [d.models.length + (d.hidden_models || []).length, false, prob],
-    conns: [d.connections.length, false],
+    aside: nAside ? [nAside, false] : null,
+    old: nOld ? [nOld, false] : null,
+    models: [d.models.filter(m => !isOld(m)).length + (d.hidden_models || []).length, false, prob],
+    conns: [d.connections.filter(c => !oldConn(c)).length, false],
     usage: USAGE.data ? [USAGE.data.reports.length, false] : null
   };
 }
 
 function drawConns() {
   const d = CONN.data, st = CONN.state || {}, running = st.status === "running";
+  CONN.old = d ? oldIds(d) : new Set();
   const body = $("#cnBody");
   if (!body) return;
   const head = running ? `<div class="alert">Читаю: ${esc(st.step || "…")}${st.total ? ` (${st.done}/${st.total})` : ""}</div>
@@ -1344,7 +1358,7 @@ function drawConns() {
     body.innerHTML = head + (running ? "" : `<p class="lead">Данных ещё нет — нажмите «Обновить данные».</p>`);
   } else {
     const nUn = d.connections.filter(c => c.status === "unused").length;
-    const nBad = d.models.filter(m => !onDemand(m) && ["s-bad", "s-warn"].includes(modelState(m)[0])).length
+    const nBad = d.models.filter(m => !aside(m) && ["s-bad", "s-warn"].includes(modelState(m)[0])).length
       + (d.hidden_models || []).filter(h => h.refresh && h.refresh.last_failed).length;
     body.innerHTML = head + `
       <p class="lead">Проверено ${fmtDate(d.date)}${d.user ? ` · ${esc(d.user)}` : " · без входа в Power BI"}${d.log ? ` · журнал шлюза с ${shortDT(d.log.since)}` : ""}.
@@ -1359,6 +1373,8 @@ function drawConns() {
         : CONN.tab === "queue" ? `<h4>Очередь обновлений</h4>${queueBox(d) || `<p class="muted">Очередь пуста. «Обновить» у модели или «Обновить все» в «Что исправить» ставят модели сюда — они пойдут по одному.</p>`}`
         : CONN.tab === "conns" ? `<h4>Подключения</h4>${connTab(d)}`
         : CONN.tab === "usage" ? `<h4>Использование отчётов</h4>${usageTab()}`
+        : CONN.tab === "aside" ? `<h4>Тест и без расписания</h4>${asideTab(d) || `<p class="muted">Таких моделей нет.</p>`}`
+        : CONN.tab === "old" ? `<h4>Старые</h4>${oldTab(d)}`
         : `<h4>Обновления моделей</h4>${modelsTab(d)}`}
       </div></div>
       ${CONN.tab === "conns" ? `<details><summary>Как понимать «не используется»</summary><div class="muted" style="margin-top:6px">
@@ -1367,7 +1383,6 @@ function drawConns() {
         Облачные подключения (не через шлюз) журнал не видит: для них решение только по списку моделей.</div></details>` : ""}`;
   }
   document.querySelectorAll("[data-cntab]").forEach(b => b.onclick = () => { CONN.tab = b.dataset.cntab; CONN.onlyBad = false; CONN.kind = ""; drawConns(); });
-  document.querySelectorAll(".odblock").forEach(x => x.ontoggle = () => { CONN.odOpen = x.open; });
   document.querySelectorAll("[data-uper]").forEach(b => b.onclick = () => { USAGE.period = +b.dataset.uper; drawConns(); });
   if ($("#useRe")) $("#useRe").onclick = () => loadUsage(true);
   document.querySelectorAll("[data-cnref]").forEach(b => b.onclick = () => { b.disabled = true; refreshModels([b.dataset.cnref]); });
@@ -1380,7 +1395,15 @@ function drawConns() {
     connPoll();
   });
   document.querySelectorAll("[data-qmv]").forEach(b => b.onclick = async () => {
-    try { CONN.queue = (await api("pbi_queue_move", { id: b.dataset.qid, action: b.dataset.qmv })).queue; drawConns(); } catch (e) { toast(errText(e), true); }
+    const id = b.dataset.qid, act = b.dataset.qmv;
+    if (act === "now" && CONN.window) {
+      const ok = await confirmBox("Запустить во время restore?",
+        `Сейчас восстанавливается база Yuki-BI (до ${esc(CONN.windowUntil || "конца окна")}). Если модель читает Yuki-BI или таблицы User, построенные из неё, обновление оборвётся. Запустить всё равно?`, "Запустить");
+      await connModal();
+      if (!ok) return;
+    }
+    b.disabled = true;
+    try { CONN.queue = (await api("pbi_queue_move", { id, action: act })).queue; if (act === "now") toast("Обновление запущено"); connPoll(); } catch (e) { toast(errText(e), true); drawConns(); }
   });
   if ($("#cnQClear")) $("#cnQClear").onclick = async () => { await api("pbi_queue_clear", {}); connPoll(); };
   if ($("#cnReset")) $("#cnReset").onclick = () => { CONN.q = ""; CONN.kind = ""; CONN.onlyBad = false; drawConns(); };
@@ -1399,7 +1422,7 @@ async function connPoll() {
   try {
     const r = await api("pbi_inventory_get", {});
     CONN.data = r.data; CONN.state = r.state; CONN.queue = r.queue || []; CONN.running = r.running || []; CONN.window = r.window;
-    CONN.paused = r.paused; CONN.notWaited = r.not_waited || [];
+    CONN.paused = r.paused; CONN.windowUntil = r.window_until; CONN.notWaited = r.not_waited || []; CONN.logins = r.logins || {};
   } catch (e) { return toast(errText(e), true); }
   drawConns();
   const refreshing = (CONN.queue || []).length || (CONN.data && CONN.data.models.some(m => String(((m.history || {}).last || {}).status || "").toLowerCase() === "unknown"));
@@ -1440,11 +1463,11 @@ function fixFor(m) {
     return null;
   }
   if (/CredentialsNotSpecified|NoCredential/i.test(code + " " + err)) {
-    const srcs = m.sources.map(x => x.path).filter(Boolean);
-    return { kind: "nocred", title: "учётные данные источника не заданы", hint: `Обычно так бывает после «Взять на себя» или нового источника: Power BI не переносит сохранённые входы. Настройки модели → «Учетные данные источника данных» → у каждого источника «Изменить учетные данные» и войдите${srcs.length ? " (" + srcs.join(", ") + ")" : ""}.` + (m.sources.some(x => connById(x.connection_id).type === "OnPremisesGatewayPersonal") ? " Источники идут через личный шлюз — его компьютер должен быть включён; надёжнее привязать модель к шлюзу YK-10 («Подключения шлюза и облака»)." : ""), link: settings, refresh: true };
+    const srcs = (m.sources || []).map(x => x.path).filter(Boolean);
+    return { kind: "nocred", title: "учётные данные источника не заданы", hint: `Обычно так бывает после «Взять на себя» или нового источника: Power BI не переносит сохранённые входы. Настройки модели → «Учетные данные источника данных» → у каждого источника «Изменить учетные данные» и войдите${srcs.length ? " (" + srcs.join(", ") + ")" : ""}.` + ((m.sources || []).some(x => connById(x.connection_id).type === "OnPremisesGatewayPersonal") ? " Источники идут через личный шлюз — его компьютер должен быть включён; надёжнее привязать модель к шлюзу YK-10 («Подключения шлюза и облака»)." : ""), link: settings, refresh: true };
   }
   if (code === CRED_ERROR || /учетные данные|credential/i.test(err)) {
-    const onGw = m.sources.some(x => { const c = connById(x.connection_id); return c.type === "OnPremisesGateway" && ["Windows", "Basic"].includes(c.credential); });
+    const onGw = (m.sources || []).some(x => { const c = connById(x.connection_id); return c.type === "OnPremisesGateway" && ["Windows", "Basic"].includes(c.credential); });
     return onGw
       ? { kind: "cred", title: "неверный логин / пароль подключения", hint: "Пароль учётки в подключении шлюза устарел. «Сменить пароль» — сразу во всех подключениях, потом обновить.", pwd: true, refresh: true }
       : { kind: "cred2", title: "неверный пароль источника (не на шлюзе YK-10)", hint: "Источник этой модели не в подключениях шлюза YK-10 (личный шлюз или облако), поэтому «Сменить пароль» его не меняет. Настройки модели → «Учетные данные источника данных» → «Изменить учетные данные».", link: settings, refresh: true };
@@ -1485,12 +1508,13 @@ function fixButtons(m, f) {
    a shared connection (once for all its models) or a model's own
    credentials - with the exact steps. */
 function oauthTargets(d) {
-  const oauthModels = d.models.filter(m => { const f = fixFor(m); return f && (f.kind === "oauth" || f.kind === "dataflow"); });
+  const oauthModels = d.models.filter(m => { if (aside(m)) return false; const f = fixFor(m); return f && (f.kind === "oauth" || f.kind === "dataflow"); });
   const byName = new Map(oauthModels.map(m => [m.workspace + "|" + m.name, m]));
   const covered = new Set();
   const cards = [];
   d.connections.filter(c => c.credential === "OAuth2" && (c.failing || []).some(f => f.exact)).forEach(c => {
     const models = c.failing.filter(f => f.exact).map(f => byName.get(f.workspace + "|" + f.name)).filter(Boolean);
+    if (!models.length) return;
     models.forEach(m => covered.add(m.id));
     cards.push({ conn: c, models });
   });
@@ -1518,7 +1542,7 @@ function oauthCard(card) {
       <div class="fixbtns"><a class="btn sm primary" href="${CONNS_URL}" target="_blank" rel="noopener">${ICON.open}Управление подключениями</a>${refresh}</div></div>`;
   }
   const m = card.model, last = (m.history || {}).last || {};
-  const src = last.error_path || (m.sources.find(x => /sharepoint|onedrive|excel|web|google/i.test(x.type + " " + x.path)) || m.sources[0] || {}).path || "";
+  const src = last.error_path || ((m.sources || []).find(x => /sharepoint|onedrive|excel|web|google/i.test(x.type + " " + x.path)) || m.sources[0] || {}).path || "";
   const usage = /usage metrics/i.test(m.name);
   return `<div class="oacard"><div class="oahead">Модель <b>«${esc(m.name)}»</b> <span class="muted">— рабочая область «${esc(m.workspace)}»${m.owner ? ", владелец " + esc(m.owner) : ""}</span></div>
     <div class="muted">Вход хранится в самой модели${src ? `, источник: <span class="cpath">${esc(src)}</span>` : ""}.</div>
@@ -1598,28 +1622,99 @@ function onDemand(m) {
   return !!m.schedule && m.schedule.enabled === false;
 }
 
-function onDemandBlock(d) {
-  const list = d.models.filter(m => onDemand(m) && m.refreshable !== false && (m.history || {}).last)
-    .sort((a, b) => (modelState(a)[0] === "s-bad" ? 0 : 1) - (modelState(b)[0] === "s-bad" ? 0 : 1) || a.name.localeCompare(b.name));
-  if (!list.length) return "";
-  const bad = list.filter(m => modelState(m)[0] === "s-bad").length;
-  return `<details class="odblock" ${CONN.odOpen ? "open" : ""}><summary><b>Обновляются по запросу</b> — ${list.length}${bad ? `, из них с ошибкой последнего обновления ${bad}` : ""}</summary>
-    <div class="muted" style="margin:6px 0 8px">Автообновление у них выключено специально, поэтому в «Обновить все» и в Telegram они не попадают. Обновляйте по одной, когда нужно.</div>
-    ${list.map(m => { const [cls, txt, det] = modelState(m); const last = (m.history || {}).last || {};
-      return `<div class="qrow"><span class="grow"><b>${esc(m.name)}</b> <span class="muted">${esc(m.workspace)}${m.kind === "dataflow" ? " · поток данных" : ""}</span>
-        ${cls === "s-bad" && det ? `<div class="muted cerr">${esc(det)}</div>` : ""}</span>
-        <span class="st ${cls}" title="${esc(det || "")}">${esc(txt)}</span><span class="muted" style="min-width:96px;text-align:right">${shortDT(last.end || last.start)}</span>
-        <button class="ibtn" data-cnref="${esc(m.id)}" ${(CONN.queue || []).includes(m.id) || String(last.status || "").toLowerCase() === "unknown" ? "disabled" : ""}>Обновить</button></div>`; }).join("")}
-  </details>`;
+/* Test workspaces: a failed refresh there is not an error. "Technical" is
+   not one - its dataflows feed production. Same rule as TEST_WS in Python. */
+function testWs(m) { return !m.personal && /test|тест|dev|demo|draft|sandbox/i.test(m.workspace || ""); }
+/* Old: no successful refresh for STALE_DAYS (or never, the last try that
+   long ago); a dataflow read by a live model is never old; a dataflow that
+   failed in all the history Service gives (10 tries) and no live model
+   reads is old. Same rule as old_ids() in Python. Tab «Старые». */
+const STALE_DAYS = 60;
+function daysAgo(iso) { const t = Date.parse(iso || ""); return isNaN(t) ? null : (Date.now() - t) / 864e5; }
+function selfOld(m) {
+  if (m.refreshable === false) return false;
+  const h = m.history || {}, last = h.last || {};
+  if (["unknown", "inprogress", "notstarted"].includes(String(last.status || "").toLowerCase())) return false;
+  const age = daysAgo(h.last_ok || h.first || last.start || last.end);
+  return age === null || age >= STALE_DAYS;
+}
+function oldIds(d) {
+  const models = (d || {}).models || [];
+  const alive = new Set(models.filter(m => !selfOld(m)).map(m => m.id));
+  const old = new Set();
+  models.forEach(m => {
+    const read = (m.read_by || []).some(r => alive.has(r));
+    if (alive.has(m.id)) {
+      const h = m.history || {};
+      if (m.kind === "dataflow" && !read && !h.last_ok && (h.n || 0) >= 10) old.add(m.id);
+      return;
+    }
+    if (m.kind === "dataflow" && read) return;
+    old.add(m.id);
+  });
+  return old;
+}
+function isOld(m) { return !!(CONN.old && CONN.old.has(m.id)); }
+/* A connection only old models / dataflows use and the gateway has not
+   touched for STALE_DAYS. */
+function oldConn(c) {
+  if (c.status !== "used" || !c.used_by.length || !c.used_by.every(u => CONN.old && CONN.old.has(u.id))) return false;
+  const lg = daysAgo((c.log || {}).last);
+  return lg === null || lg >= STALE_DAYS;
+}
+/* Kept apart from errors and counters: tabs «Тест и без расписания» and «Старые». */
+function aside(m) { return isOld(m) || onDemand(m) || testWs(m); }
+
+function asideList(list) {
+  list = list.slice().sort((a, b) => (modelState(a)[0] === "s-bad" ? 0 : 1) - (modelState(b)[0] === "s-bad" ? 0 : 1) || a.name.localeCompare(b.name));
+  return list.map(m => { const [cls, txt, det] = modelState(m); const last = (m.history || {}).last || {};
+    return `<div class="qrow"><span class="grow"><a href="${esc(modelUrl(m))}" target="_blank" rel="noopener"><b>${esc(m.name)}</b></a> <span class="muted">${esc(m.workspace)}${m.kind === "dataflow" ? " · поток данных" : ""}</span>
+      ${cls === "s-bad" && det ? `<div class="muted cerr">${esc(det)}</div>` : ""}</span>
+      <span class="st ${cls}" title="${esc(det || "")}">${esc(txt)}</span><span class="muted" style="min-width:96px;text-align:right">${last.end || last.start ? shortDT(last.end || last.start) : "—"}</span>
+      ${m.refreshable !== false ? `<button class="ibtn" data-cnref="${esc(m.id)}" ${(CONN.queue || []).includes(m.id) || String(last.status || "").toLowerCase() === "unknown" ? "disabled" : ""}>Обновить</button>` : ""}</div>`; }).join("");
+}
+
+function asideTab(d) {
+  const test = d.models.filter(m => !isOld(m) && testWs(m) && m.refreshable !== false && (m.history || {}).last);
+  const od = d.models.filter(m => !isOld(m) && !testWs(m) && onDemand(m) && m.refreshable !== false && (m.history || {}).last);
+  if (!test.length && !od.length) return "";
+  const nbad = l => l.filter(m => modelState(m)[0] === "s-bad").length;
+  const sec = (title, list, hint) => list.length ? `<h4 style="margin-top:14px">${title} — ${list.length}${nbad(list) ? `, не обновилось ${nbad(list)}` : ""}</h4>
+    <div class="muted" style="margin:-4px 0 8px">${hint}</div>${asideList(list)}` : "";
+  return `<p class="lead">Здесь то, что не обновилось — не ошибка: в «Что исправить», в счётчики, в «Обновить все» и в Telegram эти модели не попадают. Обновляйте по одной, когда нужно.</p>
+    ${sec("Тестовые рабочие области", test, "Test, Development и подобные: там часто что-то не обновлено специально.")}
+    ${sec("Без расписания (по запросу)", od, "Автообновление выключено специально; у потоков данных — последнее обновление запущено вручную.")}`;
+}
+
+function oldTab(d) {
+  const ms = d.models.filter(isOld).sort((a, b) => a.workspace.localeCompare(b.workspace) || a.name.localeCompare(b.name));
+  const cs = d.connections.filter(oldConn).sort((a, b) => (a.name || a.path).localeCompare(b.name || b.path));
+  if (!ms.length && !cs.length) return `<p class="muted">Старых нет.</p>`;
+  const byId = new Map(d.models.map(m => [m.id, m]));
+  const when = iso => iso ? shortDT(iso).split(" ")[0] : "—";
+  return `<p class="lead">Не обновлялись успешно больше ${STALE_DAYS} дней (или ни разу), а поток данных при этом не читает ни одна живая модель.
+      Здесь они только для справки: в «Что исправить», счётчики, списки моделей и подключений, «Обновить все» и Telegram не попадают.
+      Если что-то из этого нужно — обновите, и оно вернётся на свои вкладки. Ненужное лучше удалить в Service.</p>
+    ${ms.length ? `<table class="nt"><tr><th>Модель / поток данных</th><th>Последнее успешное</th><th>Последняя попытка</th><th>Кто читает</th></tr>
+      ${ms.map(m => { const h = m.history || {}, l = h.last || {};
+        const readers = (m.read_by || []).map(id => byId.get(id)).filter(Boolean);
+        return `<tr><td><a href="${esc(modelUrl(m))}" target="_blank" rel="noopener"><b>${esc(m.name)}</b></a>${m.kind === "dataflow" ? ` <span class="muted">поток данных</span>` : ""}
+          <div class="muted">${esc(m.personal ? "Моя рабочая область" : m.workspace)}${m.owner ? " · " + esc(m.owner) : ""}</div></td>
+          <td class="num">${h.last_ok ? when(h.last_ok) : `<span class="muted">${h.n >= 10 ? "нет в доступной истории" : "ни разу"}</span>`}</td>
+          <td class="num">${l.start || l.end ? `${when(l.end || l.start)}<div class="muted">${esc(String(l.status || ""))}</div>` : "—"}</td>
+          <td>${readers.length ? readers.map(r => `${esc(r.name)} <span class="muted">· ${esc(r.workspace)}</span>`).join("<br>") : `<span class="muted">${m.kind === "dataflow" ? "никто" : ""}</span>`}</td></tr>`; }).join("")}</table>` : ""}
+    ${cs.length ? `<h4 style="margin-top:14px">Подключения только старых моделей — ${cs.length}</h4>
+      <table class="nt"><tr><th>Подключение</th><th>Сервер / файл</th><th>Кто использует</th></tr>
+      ${cs.map(c => `<tr><td><b>${esc(c.name || "(без имени)")}</b><div class="muted">${esc(c.kind)}${c.type ? " · " + esc(c.type) : ""}</div></td>
+        <td class="cpath">${esc(c.path)}</td><td><div class="cused">${usedList(c.used_by)}</div></td></tr>`).join("")}</table>` : ""}`;
 }
 
 function fixPanel(d) {
   const groups = {};
-  d.models.forEach(m => { if (onDemand(m)) return; const f = fixFor(m); if (f) (groups[f.kind] = groups[f.kind] || { f, items: [] }).items.push(m); });
+  d.models.forEach(m => { if (aside(m)) return; const f = fixFor(m); if (f) (groups[f.kind] = groups[f.kind] || { f, items: [] }).items.push(m); });
   const kinds = FIX_ORDER.filter(k => groups[k] && k !== "oauth" && k !== "dataflow");
   const cards = oauthTargets(d);
-  const od = onDemandBlock(d);
-  if (!kinds.length && !cards.length && !d.connections.some(c => c.status === "unused")) return od ? `<div class="result ok">Ошибок у моделей с автообновлением нет.</div>${od}` : "";
+  if (!kinds.length && !cards.length && !d.connections.some(c => c.status === "unused")) return "";
   const oauth = cards.length ? `<div class="fixrow oarow"><div class="grow"><b>истёк вход OAuth</b> — ${cards.length} ${plural(cards.length, "место", "места", "мест")}, где войти заново
       <div class="muted">Через API вход OAuth не обновить — только вручную в браузере. По каждому месту — что именно нажать:</div>
       ${cards.map(oauthCard).join("")}</div></div>` : "";
@@ -1639,7 +1734,7 @@ function fixPanel(d) {
         ${g.f.refresh && ids.length ? `<button class="btn sm" data-cnrefall="${esc(ids.join(","))}">Обновить ${ids.length > 1 ? "все " + ids.length : ""}</button>` : ""}
         <button class="btn sm" data-cnshow="${esc(g.f.kind)}">Показать</button>
       </div></div>`;
-  }).join("")}${del}</div>${od}`;
+  }).join("")}${del}</div>`;
 }
 
 async function refreshModels(ids) {
@@ -1659,6 +1754,11 @@ function pwdModal(preselect) {
     .sort((a, b) => (failingIds.has(b.id) - failingIds.has(a.id)) || a.name.localeCompare(b.name));
   const personal = d.connections.filter(c => c.type === "OnPremisesGatewayPersonal" && (c.failing || []).some(f => f.exact)).length;
   const pre = preselect || failingIds;
+  const logins = CONN.logins || {};
+  const kindOf = c => /^sql|oracle|postgre|mysql|odbc|oledb|analysis/i.test(c.kind || "") ? "sql" : /^(file|folder|excel|sharepointfolder)/i.test(c.kind || "") ? "file" : "other";
+  const byLogin = {};
+  list.forEach(c => { const l = logins[c.id]; if (l) (byLogin[l.toLowerCase()] = byLogin[l.toLowerCase()] || { l, ids: [] }).ids.push(c.id); });
+  const nKind = k => list.filter(c => kindOf(c) === k).length;
   openModal(`<h3>Сменить пароль в подключениях</h3>
     <p class="lead">Логин и пароль запишутся во все отмеченные подключения шлюза одним действием. Пароль шифруется ключом шлюза
       и уходит только в Power BI — программа его не сохраняет и не пишет в журнал.</p>
@@ -1667,19 +1767,34 @@ function pwdModal(preselect) {
       <div class="c6"><span class="flabel">Новый пароль</span><input type="password" id="pwPass" autocomplete="new-password"></div>
     </div>
     <h4>Подключения (${list.length}) <button class="link" id="pwAll">все</button> · <button class="link" id="pwFail">только с ошибкой пароля</button> · <button class="link" id="pwNone">снять</button></h4>
+    <div class="nt-actions" style="margin:-4px 0 8px;flex-wrap:wrap">
+      <span class="muted">Выбрать:</span>
+      ${nKind("file") ? `<button class="chip-filter" data-pwkind="file">файлы и папки (${nKind("file")})</button>` : ""}
+      ${nKind("sql") ? `<button class="chip-filter" data-pwkind="sql">SQL (${nKind("sql")})</button>` : ""}
+      ${nKind("other") ? `<button class="chip-filter" data-pwkind="other">прочие (${nKind("other")})</button>` : ""}
+      ${Object.values(byLogin).sort((a, b) => a.l.localeCompare(b.l)).map(g => `<button class="chip-filter" data-pwlogin="${esc(g.l)}" title="Подключения, куда программа последний раз записала этот логин">логин ${esc(g.l)} (${g.ids.length})</button>`).join("")}
+    </div>
+    ${Object.keys(byLogin).length ? "" : `<div class="muted" style="margin:-2px 0 8px">Power BI не показывает, какой логин записан в подключении. Программа запоминает логин при каждой смене пароля здесь — после первой смены появятся кнопки «логин …».</div>`}
     <div class="pwlist">${list.map(c => `<label class="pwrow"><input type="checkbox" data-pw="${esc(c.id)}" ${pre.has(c.id) ? "checked" : ""}>
-      <span class="grow"><b>${esc(c.name || "(без имени)")}</b> <span class="muted">${esc(c.credential)} · ${esc(c.path)}</span>
+      <span class="grow"><b>${esc(c.name || "(без имени)")}</b> <span class="muted">${esc(c.credential)}${logins[c.id] ? " · логин " + esc(logins[c.id]) : ""} · ${esc(c.path)}</span>
       ${failingIds.has(c.id) ? `<br><span class="cfail" style="margin:0">⚠ ${c.failing.filter(f => f.exact && f.code === CRED_ERROR).length} моделей падают с ошибкой пароля</span>` : ""}
       ${c.used_by.length ? `<br><span class="muted">используют: ${c.used_by.length}</span>` : ""}</span></label>`).join("")}</div>
     ${personal ? `<div class="alert" style="margin-top:10px">Подключения личного шлюза (Personal) через API не меняются — у них пароль вводит владелец в настройках модели.</div>` : ""}
     <label class="check" style="margin-top:12px"><input type="checkbox" id="pwRefresh" checked> после смены запустить обновление моделей, которые падали с ошибкой пароля</label>
-    <div class="muted" style="margin-top:6px">Если пароль окажется неверным, Service сам его не проверит — увидите по ошибке следующего обновления. Совет: сначала отметьте одно подключение.</div>
+    <div class="muted" style="margin-top:6px">После записи шлюз YK-10 сразу пробует войти с новым паролем — у каждого подключения будет видно, принят ли он. Совет: сначала отметьте одно подключение.</div>
     <div id="pwRes"></div>
     <div class="foot"><button class="btn" id="pwNo">Закрыть</button><button class="btn primary" id="pwGo">Сменить пароль</button></div>`, true);
   const boxes = () => [...document.querySelectorAll("[data-pw]")];
   $("#pwAll").onclick = () => boxes().forEach(b => b.checked = true);
   $("#pwNone").onclick = () => boxes().forEach(b => b.checked = false);
   $("#pwFail").onclick = () => boxes().forEach(b => b.checked = failingIds.has(b.dataset.pw));
+  const kindById = new Map(list.map(c => [c.id, kindOf(c)]));
+  document.querySelectorAll("[data-pwkind]").forEach(x => x.onclick = () => boxes().forEach(b => b.checked = kindById.get(b.dataset.pw) === x.dataset.pwkind));
+  document.querySelectorAll("[data-pwlogin]").forEach(x => x.onclick = () => {
+    const l = x.dataset.pwlogin.toLowerCase();
+    boxes().forEach(b => b.checked = String(logins[b.dataset.pw] || "").toLowerCase() === l);
+    if (!$("#pwUser").value) $("#pwUser").value = x.dataset.pwlogin;
+  });
   $("#pwNo").onclick = () => connModal();
   $("#pwGo").onclick = async () => {
     const ids = boxes().filter(b => b.checked).map(b => b.dataset.pw);
@@ -1700,7 +1815,7 @@ async function pwdProgress(id) {
     try { job = await api("pbi_job", { job: id }); } catch (e) { return toast(errText(e), true); }
     const rows = job.items.map(it => `<div class="jobrow"><div class="st">${it.ok === null ? "…" : it.ok ? "✓" : "✗"}</div>
       <div style="flex:1">${it.kind === "refresh" ? "обновление" : "пароль"} · <b>${esc(it.name || "")}</b>${it.workspace ? ` <span class="muted">${esc(it.workspace)}</span>` : ""}
-      ${it.ok === false ? `<br><span style="color:var(--bad)">${esc(errText(it.error))}</span>` : it.ok && it.kind === "refresh" ? ` <span class="muted">запущено</span>` : ""}</div></div>`).join("");
+      ${it.ok === false ? `<br><span style="color:var(--bad)">${esc(errText(it.error))}</span>` : it.ok && it.kind === "refresh" ? ` <span class="muted">запущено</span>` : it.ok && it.checked ? ` <span style="color:var(--ok)">шлюз вошёл — пароль верный</span>` : it.ok ? ` <span class="muted">записан (проверить через шлюз не удалось)</span>` : ""}</div></div>`).join("");
     const done = job.status !== "running";
     openModal(`<h3>Смена пароля</h3><p class="lead">${done ? (job.status === "done" ? "Готово." : "Готово, но не всё прошло — см. ниже.") : "Идёт…"} ${job.items.length}/${job.total}</p>${rows}
       <div class="foot"><button class="btn" id="ppNo">${done ? "К подключениям" : "Закрыть"}</button></div>`, true);

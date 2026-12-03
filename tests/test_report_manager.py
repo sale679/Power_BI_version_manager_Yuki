@@ -473,5 +473,47 @@ class RemoteOpenAndNightlyTest(unittest.TestCase):
             shutil.rmtree(base, ignore_errors=True)
 
 
+class OldItemsTest(unittest.TestCase):
+    """The «old» rule of the connections window (tab «Старые»)."""
+
+    @staticmethod
+    def ago(days: int) -> str:
+        from datetime import datetime, timedelta, timezone
+        return (datetime.now(timezone.utc) - timedelta(days=days)) \
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def item(self, mid, kind="model", ok=None, first=None, n=1,
+             status="Failed", read_by=None, refreshable=True):
+        last = {"status": status, "start": first or ok, "end": first or ok}
+        m = {"id": mid, "kind": kind, "refreshable": refreshable,
+             "history": {"last": last, "last_ok": ok, "first": first,
+                         "n": n}}
+        if read_by is not None:
+            m["read_by"] = read_by
+        return m
+
+    def test_rule(self):
+        data = {"models": [
+            self.item("fresh", ok=self.ago(3), status="Completed"),
+            self.item("stale", ok=self.ago(90), status="Completed"),
+            self.item("never", first=None),
+            self.item("live_query", first=None, refreshable=False),
+            self.item("running", first=self.ago(200), status="Unknown"),
+            # old dataflow, but a live model reads it
+            self.item("df_read", "dataflow", ok=self.ago(100),
+                      read_by=["fresh"]),
+            # failing in all 10 tries, nobody alive reads it
+            self.item("df_dead", "dataflow", first=self.ago(9), n=10,
+                      read_by=["stale"]),
+            # failing recently, a live model reads it
+            self.item("df_fail_read", "dataflow", first=self.ago(9), n=10,
+                      read_by=["fresh"]),
+            # failing, few tries known - too early to say
+            self.item("df_new", "dataflow", first=self.ago(2), n=3),
+        ]}
+        self.assertEqual(rm.old_ids(data),
+                         {"stale", "never", "df_dead"})
+
+
 if __name__ == "__main__":
     unittest.main()

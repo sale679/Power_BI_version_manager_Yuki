@@ -25,7 +25,7 @@ import threading
 import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
@@ -3131,10 +3131,18 @@ def _service_part(out: dict) -> tuple[list, list, dict]:
                 "displayName") or ""
         return conns, models, ws_names
     items = []
+    readers: dict = {}
     for i, ws in enumerate(wss):
         name = ws.get("displayName") or ""
         ws_names[str(ws.get("id", "")).lower()] = name
         _inv_step("рабочая область «" + name + "»", i, len(wss))
+        try:
+            for x in FAB.dataflow_readers(ws):
+                readers.setdefault(str(x.get("dataflowObjectId")).lower(),
+                                   set()).add(
+                    str(x.get("datasetObjectId")).lower())
+        except pbi.PbiError as exc:
+            log.info("dataflow readers of %s: %s", name, exc)
         for kind, getter in (("model", FAB.datasets),
                              ("dataflow", FAB.dataflows)):
             try:
@@ -3148,6 +3156,9 @@ def _service_part(out: dict) -> tuple[list, list, dict]:
         for n, fut in enumerate(futures, 1):
             models.append(fut.result())
             _inv_step("модели и потоки данных", n, len(items))
+    for m in models:
+        if m["kind"] == "dataflow":
+            m["read_by"] = sorted(readers.get(m["id"], ()))
     return conns, models, ws_names
 
 
@@ -3336,9 +3347,30 @@ def _inventory_scan() -> None:
         out["user"] = AUTH.user
         conns, models, ws_names = _service_part(out)
     _build_inventory(out, conns, models, ws_names, logs)
+    _keep_known_history(out)
     with _INV_FILE_LOCK:
         write_json(INVENTORY_FILE, out)
     _notify_safe()
+
+
+def _keep_known_history(out: dict) -> None:
+    """Service gives only the last 10-30 refreshes: keep the last success
+    and the oldest attempt seen by earlier scans (for the «old» rule)."""
+    try:
+        prev = {m["id"]: m.get("history") or {}
+                for m in (load_json(INVENTORY_FILE).get("models") or [])}
+    except (OSError, ValueError):
+        return
+    for m in out.get("models", []):
+        hist, old = m.get("history"), prev.get(m["id"])
+        if not hist or not old:
+            continue
+        if not hist.get("last_ok") and old.get("last_ok"):
+            hist["last_ok"] = old["last_ok"]
+        firsts = [x for x in (hist.get("first"), old.get("first")) if x]
+        if firsts:
+            hist["first"] = min(firsts, key=lambda x: _utc(x) or
+                                datetime.max.replace(tzinfo=timezone.utc))
 
 
 def _inventory_run() -> None:
@@ -3370,7 +3402,9 @@ def _inventory_payload() -> dict:
             "not_waited": sorted(_NOT_WAITED & _RUNNING),
             "paused": QUEUE_PAUSED["on"],
             "window": _in_restore_window(),
-            "parallel": max(1, int(CONFIG.get("refresh_parallel") or 1))}
+            "window_until": _restore_window_end(),
+            "parallel": max(1, int(CONFIG.get("refresh_parallel") or 1)),
+            "logins": gateway_logins()}
 
 
 def act_pbi_inventory(body: dict) -> dict:
@@ -3404,10 +3438,11 @@ def inventory_brief() -> dict:
         except (OSError, ValueError):
             return {"running": running}
         failed = 0
+        old = old_ids(d)
         for m in d.get("models", []):
             last = (m.get("history") or {}).get("last") or {}
             if str(last.get("status", "")).lower() in ("failed", "error") \
-                    and not on_demand(m):
+                    and not set_aside(m) and m["id"] not in old:
                 failed += 1
         failed += sum(1 for h in d.get("hidden_models", [])
                       if (h.get("refresh") or {}).get("last_failed"))
@@ -3458,6 +3493,15 @@ def _update_inventory_model(model_id: str, **fields: Any) -> None:
             return
         for m in data.get("models", []):
             if m["id"] == model_id:
+                old = m.get("history") or {}
+                new = fields.get("history")
+                if isinstance(new, dict):
+                    if not new.get("last_ok") and old.get("last_ok"):
+                        new["last_ok"] = old["last_ok"]
+                    firsts = [x for x in (new.get("first"), old.get("first"))
+                              if x and _utc(x)]
+                    if firsts:
+                        new["first"] = min(firsts, key=_utc)
                 m.update(fields)
         write_json(INVENTORY_FILE, data)
 
@@ -3525,14 +3569,21 @@ _RUNNING: set = set()
 
 
 def _in_restore_window() -> bool:
+    return _restore_window_end() is not None
+
+
+def _restore_window_end() -> Optional[str]:
+    """"HH:MM" when the current Yuki-BI restore window ends, None outside."""
     cfg = nightly_cfg()
     now = datetime.now()
     half = cfg["window_minutes"]
     for h in cfg["restore_hours"]:
         center = now.replace(hour=h % 24, minute=0, second=0, microsecond=0)
-        if abs((now - center).total_seconds()) <= half * 60:
-            return True
-    return False
+        for c in (center, center + timedelta(days=1),
+                  center - timedelta(days=1)):
+            if abs((now - c).total_seconds()) <= half * 60:
+                return (c + timedelta(minutes=half)).strftime("%H:%M")
+    return None
 
 
 def _queue_worker() -> None:
@@ -3577,9 +3628,26 @@ def enqueue_refresh(ids: list[str]) -> list[str]:
 
 def act_pbi_queue_move(body: dict) -> dict:
     """Change the order of the queue: {"id", "action": first / up / down /
-    remove}."""
+    remove / now}. "now" starts it at once - also inside a restore window
+    and next to running refreshes (the user's decision)."""
     mid = str(body.get("id") or "").lower()
     action = str(body.get("action") or "")
+    if action == "now":
+        m = {x["id"]: x for x in
+             (inventory_data() or {}).get("models", [])}.get(mid)
+        if m is None:
+            raise AppError("pbi_job_not_found")
+        with _QUEUE_LOCK:
+            if mid in REFRESH_QUEUE:
+                REFRESH_QUEUE.remove(mid)
+        try:
+            _start_refresh(m)
+        except (AppError, pbi.PbiError):
+            enqueue_refresh([mid])
+            raise
+        log.info("refresh of %s started by hand from the queue", m["name"])
+        with _QUEUE_LOCK:
+            return {"queue": list(REFRESH_QUEUE)}
     with _QUEUE_LOCK:
         if mid in REFRESH_QUEUE:
             i = REFRESH_QUEUE.index(mid)
@@ -3708,7 +3776,7 @@ def act_pbi_set_password(body: dict) -> dict:
             for m in data.get("models", []):
                 last = (m.get("history") or {}).get("last") or {}
                 if last.get("error_code") != CRED_ERROR or m["id"] in seen \
-                        or on_demand(m):
+                        or set_aside(m):
                     continue
                 if any(s.get("connection_id") == cid for s in m["sources"]):
                     seen.add(m["id"])
@@ -3742,9 +3810,42 @@ def act_pbi_set_password(body: dict) -> dict:
             state["password_failed"] = True
             raise
         log.info("credentials of connection %s changed", task["name"])
-        return {}
+        _remember_login(c["id"], username)
+        # Service does not check the password - the gateway does, here.
+        try:
+            FAB.datasource_status(gid, c["id"])
+        except pbi.PbiError as exc:
+            code = str(exc.params.get("error_code") or "")
+            if exc.params.get("status") == 400 and code.startswith("DM_"):
+                state["password_failed"] = True
+                log.warning("connection %s rejects the new credentials: %s",
+                            task["name"], code)
+                raise AppError("pwd_rejected", reason=code) from None
+            log.warning("status of connection %s: %s", task["name"], exc)
+            return {"checked": False}
+        return {"checked": True}
 
     return _job_start("password", tasks, worker)
+
+
+# Login (never the password) last written to each gateway connection: the
+# API does not return it, so the password window can select by account.
+GW_LOGINS = APP_DIR / "gateway_logins.json"
+_GW_LOGINS_LOCK = threading.Lock()
+
+
+def gateway_logins() -> dict:
+    try:
+        return load_json(GW_LOGINS)
+    except (OSError, ValueError):
+        return {}
+
+
+def _remember_login(conn_id: str, username: str) -> None:
+    with _GW_LOGINS_LOCK:
+        data = gateway_logins()
+        data[conn_id] = username
+        write_json(GW_LOGINS, data)
 
 
 def _model_view(m: dict, how: str) -> dict:
@@ -4080,6 +4181,7 @@ def notify_refresh_failures(data: Optional[dict]) -> int:
         except (OSError, ValueError):
             state = {}
         new, keys = [], {}
+        old = old_ids(data)
         for m in data.get("models", []):
             last = (m.get("history") or {}).get("last") or {}
             if str(last.get("status", "")).lower() not in ("failed",
@@ -4087,6 +4189,7 @@ def notify_refresh_failures(data: Optional[dict]) -> int:
                 continue
             if re.search(r"usage metrics", m.get("name", ""), re.I) \
                     or on_demand(m) or m.get("personal") \
+                    or m["id"] in old \
                     or NOT_PROD_WS.search(m.get("workspace", "")):
                 continue
             when = _utc(last.get("end") or last.get("start") or "")
@@ -4130,6 +4233,60 @@ def on_demand(m: dict) -> bool:
         return str(last.get("type") or "") == "OnDemand"
     sch = m.get("schedule")
     return bool(sch) and sch.get("enabled") is False
+
+
+# Old: not refreshed successfully for STALE_DAYS (or never, the last try
+# that long ago). A dataflow read by a model that is not old is never
+# old. Same rule as oldIds() in the UI (tab «Старые»).
+STALE_DAYS = 60
+
+
+def _self_old(m: dict, now: datetime) -> bool:
+    if m.get("refreshable") is False:
+        return False
+    hist = m.get("history") or {}
+    last = hist.get("last") or {}
+    if str(last.get("status") or "").lower() in ("unknown", "inprogress",
+                                                  "notstarted"):
+        return False
+    ref = hist.get("last_ok") or hist.get("first") or last.get("start") \
+        or last.get("end")
+    when = _utc(ref) if ref else None
+    return when is None or (now - when).days >= STALE_DAYS
+
+
+def old_ids(data: Optional[dict]) -> set:
+    """Ids of old models and dataflows."""
+    models = (data or {}).get("models") or []
+    now = datetime.now(timezone.utc)
+    alive = {m["id"] for m in models if not _self_old(m, now)}
+    old = set()
+    for m in models:
+        read = any(r in alive for r in m.get("read_by") or ())
+        if m["id"] in alive:
+            # A dataflow failing in all the history Service gives (10
+            # tries) that no live model reads: not wanted any more.
+            hist = m.get("history") or {}
+            if m.get("kind") == "dataflow" and not read \
+                    and not hist.get("last_ok") \
+                    and int(hist.get("n") or 0) >= 10:
+                old.add(m["id"])
+            continue
+        if m.get("kind") == "dataflow" and read:
+            continue
+        old.add(m["id"])
+    return old
+
+
+# Test workspaces: a failed refresh there is not an error (often on
+# purpose). "Technical" is not one - its dataflows feed production.
+TEST_WS = re.compile(r"test|тест|dev|demo|draft|sandbox", re.I)
+
+
+def set_aside(m: dict) -> bool:
+    """Kept apart from errors: on request or in a test workspace. Same
+    rule as the UI (tab «Тест и без расписания»)."""
+    return on_demand(m) or bool(TEST_WS.search(m.get("workspace") or ""))
 
 
 def _notify_safe() -> None:

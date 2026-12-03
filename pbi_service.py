@@ -714,6 +714,16 @@ class Fabric:
                                 audience="pbi")
         return (data or {}).get("value") or []
 
+    def dataflow_readers(self, ws: dict) -> list[dict]:
+        """Which datasets of the workspace read which dataflows:
+        [{datasetObjectId, dataflowObjectId, workspaceObjectId}]."""
+        if not self._group(ws):
+            return []
+        _, _, data = self._call(
+            "GET", self._group(ws) + "/datasets/upstreamDataflows",
+            audience="pbi")
+        return (data or {}).get("value") or []
+
     def item_sources(self, ws: dict, kind: str, item: str) -> list[dict]:
         """Data sources of a dataset or dataflow: [{type, path, ...}]."""
         coll = "datasets" if kind == "model" else "dataflows"
@@ -727,7 +737,7 @@ class Fabric:
                 for d in (data or {}).get("value") or []]
 
     def refresh_history(self, ws: dict, model: str,
-                        top: int = 10) -> dict:
+                        top: int = 30) -> dict:
         """Last refresh and last successful one of a dataset."""
         _, _, data = self._call(
             "GET", f"{self._group(ws)}/datasets/{model}/refreshes?$top={top}",
@@ -818,6 +828,13 @@ class Fabric:
                        "encryptionAlgorithm": "RSA-OAEP",
                        "privacyLevel": privacy}}, audience="pbi")
 
+    def datasource_status(self, gateway: str, datasource: str) -> None:
+        """Let the gateway try to connect with the stored credentials.
+        Returns quietly when it works; raises PbiError (pbi_http, status
+        400, error_code DM_GWPipeline_...) when it does not."""
+        self._call("GET", f"/gateways/{gateway}/datasources/{datasource}/status",
+                   audience="pbi")
+
     def delete_gateway_datasource(self, gateway: str, datasource: str) -> None:
         """Delete a connection of an on-premises gateway (Power BI API)."""
         self._call("DELETE", f"/gateways/{gateway}/datasources/{datasource}",
@@ -867,7 +884,11 @@ def _history(rows: list[dict], exc_key: str) -> dict:
                 "end": row.get("endTime"), "type": row.get("refreshType"),
                 "error": err["text"], "error_code": err["code"],
                 "error_path": err["path"]}
-    out: dict = {"last": one(rows[0]) if rows else None, "last_ok": None}
+    # "first": start of the oldest refresh known - how long an item has
+    # been failing when there is no success in the history.
+    out: dict = {"last": one(rows[0]) if rows else None, "last_ok": None,
+                 "first": rows[-1].get("startTime") if rows else None,
+                 "n": len(rows)}
     for row in rows:
         if str(row.get("status", "")).lower() in ("completed", "success"):
             out["last_ok"] = row.get("endTime")
