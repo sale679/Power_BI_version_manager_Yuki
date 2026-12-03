@@ -9,8 +9,8 @@ longer than 1024 bits:
 - random AES-256 key (32 bytes) and HMAC-SHA256 key (64 bytes);
 - message: algorithm choices [0, 0] + HMAC(choices + iv + cipher) + iv
   + AES-256-CBC/PKCS7(credentials JSON);
-- keys: [0, 1] + aes key + hmac key, RSA-OAEP (SHA-1) with the gateway
-  key;
+- keys: [0, 1] + aes key + hmac key, RSA-OAEP (SHA-256, MGF1-SHA-256)
+  with the gateway key;
 - result: base64(encrypted keys) + base64(message).
 
 Python stdlib only: AES and OAEP are written out here (encryption only).
@@ -110,18 +110,19 @@ def _mgf1(seed: bytes, length: int) -> bytes:
     out = b""
     counter = 0
     while len(out) < length:
-        out += hashlib.sha1(seed + counter.to_bytes(4, "big")).digest()
+        out += hashlib.sha256(seed + counter.to_bytes(4, "big")).digest()
         counter += 1
     return out[:length]
 
 
 def rsa_oaep_encrypt(modulus: int, exponent: int, message: bytes) -> bytes:
-    """RSAES-OAEP with SHA-1 and MGF1-SHA-1, empty label."""
+    """RSAES-OAEP with SHA-256 and MGF1-SHA-256, empty label (as the
+    gateway expects - Microsoft's sample uses SHA-256 for both)."""
     k = (modulus.bit_length() + 7) // 8
-    h_len = 20
+    h_len = 32
     if len(message) > k - 2 * h_len - 2:
         raise ValueError("message too long for the key")
-    l_hash = hashlib.sha1(b"").digest()
+    l_hash = hashlib.sha256(b"").digest()
     ps = b"\x00" * (k - len(message) - 2 * h_len - 2)
     db = l_hash + ps + b"\x01" + message
     seed = os.urandom(h_len)
@@ -138,7 +139,7 @@ def credentials_json(username: str, password: str) -> str:
     """Credentials of a Windows / Basic connection as Power BI wants."""
     return json.dumps({"credentialData": [
         {"name": "username", "value": username},
-        {"name": "password", "value": password}]}, ensure_ascii=False)
+        {"name": "password", "value": password}]})
 
 
 def encrypt(plain: bytes, modulus_b64: str, exponent_b64: str) -> str:
