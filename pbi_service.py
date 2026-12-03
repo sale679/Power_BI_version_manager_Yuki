@@ -43,11 +43,16 @@ FABRIC_SCOPES = ("https://api.fabric.microsoft.com/Item.ReadWrite.All "
 PBI_SCOPES = ("https://analysis.windows.net/powerbi/api/Dataset.ReadWrite.All "
               "https://analysis.windows.net/powerbi/api/Dataflow.Read.All")
 APPS_SCOPES = "https://analysis.windows.net/powerbi/api/App.Read.All"
+# Refresh of dataflows: asked separately (stage "dataflow"), the rest
+# works without it.
+DATAFLOW_SCOPES = ("https://analysis.windows.net/powerbi/api/"
+                   "Dataflow.ReadWrite.All")
 # Power BI API scopes asked in the second sign-in step (one consent).
 PBI_CONSENT = (PBI_SCOPES, APPS_SCOPES)
 # Seconds after a consent during which "no consent" is a delay, not a no.
 CONSENT_SETTLE = 120
-SCOPES = {"fabric": FABRIC_SCOPES, "pbi": PBI_SCOPES, "apps": APPS_SCOPES}
+SCOPES = {"fabric": FABRIC_SCOPES, "pbi": PBI_SCOPES, "apps": APPS_SCOPES,
+          "dataflow": DATAFLOW_SCOPES}
 BASE_SCOPES = "openid profile offline_access"
 GUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
@@ -277,8 +282,9 @@ class Auth:
         """
         if not self.configured:
             raise PbiError("pbi_not_configured")
-        scopes = FABRIC_SCOPES if stage == "fabric" else " ".join(
-            PBI_CONSENT)
+        scopes = (FABRIC_SCOPES if stage == "fabric"
+                  else DATAFLOW_SCOPES if stage == "dataflow"
+                  else " ".join(PBI_CONSENT))
         url = f"{LOGIN}/{self.tenant}/oauth2/v2.0/devicecode"
         status, _, data = _request("POST", url, form={
             "client_id": self.client_id,
@@ -330,6 +336,13 @@ class Auth:
                     self._stored_client = self.client_id
                     self.pending = None
                     self._save()
+                    if stage == "dataflow":
+                        self.consent["dataflow"] = True
+                        self.consent_at = time.time()
+                        self.pending = None
+                        self._save()
+                        log.info("dataflow refresh consent given")
+                        return
                     if stage == "pbi":
                         self.consent = {"pbi": True, "apps": True}
                         self.consent_at = time.time()
@@ -734,6 +747,44 @@ class Fabric:
                 "days": data.get("days") or [],
                 "times": data.get("times") or [],
                 "tz": data.get("localTimeZoneId", "")}
+
+    # -- credentials of gateway connections, refresh (write)
+    def gateway_key(self, gateway: str) -> dict:
+        """Public key of a gateway: {"exponent", "modulus"} (base64)."""
+        _, _, data = self._call("GET", f"/gateways/{gateway}",
+                                audience="pbi")
+        key = (data or {}).get("publicKey") or {}
+        if not key.get("modulus"):
+            raise PbiError("pbi_no_gateway_key", gateway=gateway)
+        return key
+
+    def set_credentials(self, gateway: str, datasource: str,
+                        cred_type: str, encrypted: str,
+                        encrypted_connection: str, privacy: str) -> None:
+        """New credentials of a gateway data source (= connection)."""
+        self._call("PATCH", f"/gateways/{gateway}/datasources/{datasource}",
+                   {"credentialDetails": {
+                       "credentialType": cred_type,
+                       "credentials": encrypted,
+                       "encryptedConnection": encrypted_connection,
+                       "encryptionAlgorithm": "RSA-OAEP",
+                       "privacyLevel": privacy}}, audience="pbi")
+
+    def refresh_item(self, ws: dict, kind: str, item: str) -> None:
+        """Start a refresh of a dataset or a dataflow."""
+        if kind == "dataflow":
+            self._call("POST",
+                       f"{self._group(ws)}/dataflows/{item}/refreshes",
+                       {"notifyOption": "NoNotification"},
+                       audience="dataflow")
+        else:
+            self._call("POST", f"{self._group(ws)}/datasets/{item}/refreshes",
+                       {"notifyOption": "NoNotification"}, audience="pbi")
+
+    def item_history(self, ws: dict, kind: str, item: str) -> dict:
+        if kind == "dataflow":
+            return self.dataflow_history(ws, item)
+        return self.refresh_history(ws, item)
 
     def last_refresh(self, ws: str, model: str) -> Optional[dict]:
         _, _, data = self._call(

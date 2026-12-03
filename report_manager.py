@@ -30,10 +30,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 
+import gateway_crypto
 import gateway_logs as gwlogs
 import pbi_service as pbi
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = APP_DIR / "config.json"
@@ -250,6 +251,8 @@ def validate_config(cfg: dict) -> dict:
         "nightly": cfg.get("nightly", CONFIG.get("nightly") or {}),
         "gateway_logs": cfg.get("gateway_logs",
                                 CONFIG.get("gateway_logs") or {}),
+        "inventory_minutes": cfg.get("inventory_minutes",
+                                     CONFIG.get("inventory_minutes", 30)),
         "autolink_by": cfg.get("autolink_by", CONFIG.get("autolink_by"))
         or "pbip",
     }
@@ -1555,6 +1558,7 @@ def build_state() -> dict:
                                    reverse=True),
                 "instances": instances,
                 "service": _service_info(reg, rep, instances),
+                "pbi_refresh": report_refresh(reg, rep),
                 "prod": reg["prod_transfers"].get(rep["id"], []),
             })
 
@@ -3183,6 +3187,8 @@ def _build_inventory(out: dict, conns: list, models: list,
                    "kind": det.get("type") or "",
                    "path": det.get("path") or "",
                    "credential": cred.get("credentialType") or "",
+                   "encryption": cred.get("connectionEncryption") or "",
+                   "privacy": c.get("privacyLevel") or "",
                    "used_by": [], "maybe_used_by": [], "log": None})
     by_id = {c["id"]: c for c in cl}
     by_path: dict = {}
@@ -3305,7 +3311,8 @@ def _inventory_scan() -> None:
         out["user"] = AUTH.user
         conns, models, ws_names = _service_part(out)
     _build_inventory(out, conns, models, ws_names, logs)
-    write_json(INVENTORY_FILE, out)
+    with _INV_FILE_LOCK:
+        write_json(INVENTORY_FILE, out)
 
 
 def _inventory_run() -> None:
@@ -3378,7 +3385,279 @@ def inventory_brief() -> dict:
     return dict(_BRIEF["data"], running=running)
 
 
+# ------------------------------------------- fixing: password, refresh
+#
+# New password of gateway connections (all chosen at once, encrypted
+# with the gateway key - gateway_crypto), refresh of models and
+# dataflows, and the state of refreshes for the report cells. The
+# password lives only in the request and the job thread: it is never
+# logged, stored or returned.
+
+CRED_ERROR = "DM_GWPipeline_Gateway_InvalidConnectionCredentials"
+_INV_FILE_LOCK = threading.Lock()
+_INV_CACHE: dict = {"mtime": None, "data": None}
+_WATCHED: set = set()
+# Workspaces of tests and drafts: not "the production" model of a report.
+NOT_PROD_WS = re.compile(r"test|dev|demo|draft|technical|sandbox|тест",
+                         re.I)
+
+
+def inventory_data() -> Optional[dict]:
+    """The last inventory, cached by file time."""
+    try:
+        mtime = INVENTORY_FILE.stat().st_mtime
+    except OSError:
+        return None
+    if _INV_CACHE["mtime"] != mtime:
+        try:
+            _INV_CACHE.update(mtime=mtime, data=load_json(INVENTORY_FILE))
+        except (OSError, ValueError):
+            return _INV_CACHE["data"]
+    return _INV_CACHE["data"]
+
+
+def _update_inventory_model(model_id: str, **fields: Any) -> None:
+    """Change one model in the stored inventory (refresh state)."""
+    with _INV_FILE_LOCK:
+        data = inventory_data()
+        if not data:
+            return
+        for m in data.get("models", []):
+            if m["id"] == model_id:
+                m.update(fields)
+        write_json(INVENTORY_FILE, data)
+
+
+def _ws_of(m: dict) -> dict:
+    return {"id": m["workspace_id"],
+            "type": "Personal" if m.get("personal") else "Workspace"}
+
+
+def _watch_refresh(m: dict) -> None:
+    """Follow a started refresh until it ends (at most 4 hours)."""
+    key = m["id"]
+    if key in _WATCHED:
+        return
+    _WATCHED.add(key)
+    try:
+        deadline = time.time() + 4 * 3600
+        time.sleep(20)
+        while time.time() < deadline:
+            try:
+                hist = FAB.item_history(_ws_of(m), m["kind"], m["id"])
+            except pbi.PbiError as exc:
+                log.warning("refresh watch %s: %s", m["name"], exc)
+                time.sleep(60)
+                continue
+            last = hist.get("last") or {}
+            st = str(last.get("status", "")).lower()
+            if st not in ("unknown", "inprogress", "notstarted", ""):
+                _update_inventory_model(key, history=hist)
+                log.info("refresh of %s ended: %s", m["name"],
+                         last.get("status"))
+                return
+            time.sleep(30)
+    finally:
+        _WATCHED.discard(key)
+
+
+def _start_refresh(m: dict) -> None:
+    FAB.refresh_item(_ws_of(m), m["kind"], m["id"])
+    hist = dict(m.get("history") or {})
+    hist["last"] = {"status": "Unknown", "start": now_iso(), "end": None,
+                    "type": "ViaApi", "error": "", "error_code": "",
+                    "error_path": ""}
+    _update_inventory_model(m["id"], history=hist)
+    threading.Thread(target=_watch_refresh, args=(m,), daemon=True).start()
+
+
+def act_pbi_refresh(body: dict) -> dict:
+    """Start refreshes of models / dataflows: {"ids": [...]}."""
+    data = inventory_data() or {}
+    by_id = {m["id"]: m for m in data.get("models", [])}
+    ids = [str(x).lower() for x in body.get("ids") or []]
+    if not ids:
+        raise AppError("pbi_nothing")
+    started, failed = [], []
+    for mid in ids:
+        m = by_id.get(mid)
+        if m is None:
+            failed.append({"id": mid, "error": {"code": "pbi_job_not_found",
+                                                "params": {}}})
+            continue
+        try:
+            _start_refresh(m)
+            started.append(mid)
+        except (AppError, pbi.PbiError) as exc:
+            failed.append({"id": mid, "name": m["name"],
+                           "error": _perr(exc)})
+    return {"started": started, "failed": failed}
+
+
+def act_pbi_set_password(body: dict) -> dict:
+    """New login / password in chosen gateway connections at once.
+
+    body: {"ids": [connection ids], "username", "password",
+    "refresh": bool - then refresh the models that failed with a
+    credentials error through these connections}.
+    """
+    username = str(body.get("username") or "").strip()
+    password = str(body.get("password") or "")
+    ids = [str(x).lower() for x in body.get("ids") or []]
+    if not ids or not username or not password:
+        raise AppError("pwd_incomplete")
+    data = inventory_data() or {}
+    conns = {c["id"]: c for c in data.get("connections", [])}
+    tasks = []
+    for cid in ids:
+        c = conns.get(cid)
+        if c is None or c.get("type") != "OnPremisesGateway":
+            raise AppError("pwd_bad_connection", connection=cid)
+        tasks.append({"kind": "password", "connection": cid,
+                      "name": c.get("name") or c.get("path")})
+    if body.get("refresh"):
+        by_id = {m["id"]: m for m in data.get("models", [])}
+        seen = set()
+        for cid in ids:
+            for m in data.get("models", []):
+                last = (m.get("history") or {}).get("last") or {}
+                if last.get("error_code") != CRED_ERROR or m["id"] in seen:
+                    continue
+                if any(s.get("connection_id") == cid for s in m["sources"]):
+                    seen.add(m["id"])
+                    tasks.append({"kind": "refresh", "model": m["id"],
+                                  "name": by_id[m["id"]]["name"],
+                                  "workspace": m["workspace"]})
+    AUTH.token("pbi")
+    keys: dict = {}
+    state = {"password_failed": False}
+    secret = gateway_crypto.credentials_json(username, password)
+
+    def worker(task: dict, item: dict) -> dict:
+        if task["kind"] == "refresh":
+            if state["password_failed"]:
+                raise AppError("pwd_refresh_skipped")
+            m = {x["id"]: x for x in
+                 (inventory_data() or {}).get("models", [])}[task["model"]]
+            _start_refresh(m)
+            return {}
+        c = conns[task["connection"]]
+        try:
+            gid = c["gateway_id"]
+            if gid not in keys:
+                keys[gid] = FAB.gateway_key(gid)
+            enc = gateway_crypto.encrypt(secret.encode("utf-8"),
+                                         keys[gid]["modulus"],
+                                         keys[gid]["exponent"])
+            FAB.set_credentials(
+                gid, c["id"], c.get("credential") or "Windows", enc,
+                "Encrypted" if c.get("encryption") == "Encrypted"
+                else "NotEncrypted", c.get("privacy") or "Organizational")
+        except Exception:
+            state["password_failed"] = True
+            raise
+        log.info("credentials of connection %s changed", task["name"])
+        return {}
+
+    return _job_start("password", tasks, worker)
+
+
+def _model_view(m: dict, how: str) -> dict:
+    return {"id": m["id"], "name": m["name"], "kind": m["kind"],
+            "workspace": m["workspace"], "workspace_id": m["workspace_id"],
+            "personal": m.get("personal", False), "how": how,
+            "refreshable": m.get("refreshable", True),
+            "history": m.get("history"), "schedule": m.get("schedule"),
+            "gateway": (m.get("log") or {}).get("refresh")}
+
+
+def report_refresh(reg: dict, rep: dict) -> dict:
+    """Refresh state of the report's model in Service, per environment.
+
+    The model linked for publishing wins; for a production environment
+    without a link - the model of the same name outside test workspaces,
+    if there is exactly one.
+    """
+    data = inventory_data()
+    if not data:
+        return {}
+    models = [m for m in data.get("models", []) if m["kind"] == "model"]
+    by_id = {m["id"]: m for m in models}
+    entries = reg.get("service", {}).get(rep["id"], {})
+    out = {}
+    for env in ENV_ORDER:
+        mid = str((entries.get(env) or {}).get("model_id") or "").lower()
+        if mid and mid in by_id:
+            out[env] = _model_view(by_id[mid], "link")
+            continue
+        if not ENVS[env].get("prod"):
+            continue
+        name = _norm_name(rep["name"])
+        cands = [m for m in models if _norm_name(m["name"]) == name
+                 and not m.get("personal")
+                 and not NOT_PROD_WS.search(m["workspace"])]
+        if len(cands) == 1:
+            out[env] = _model_view(cands[0], "name")
+        elif len(cands) > 1:
+            out[env] = {"candidates": [c["workspace"] for c in cands]}
+        else:
+            out[env] = {"none": True}
+    return out
+
+
+def act_pbi_set_model(body: dict) -> dict:
+    """Which Service model shows the refresh state of a report cell.
+
+    {"report", "env", "model_id"} - empty model_id: back to matching by
+    name. Only the model is stored; publishing links stay as they are.
+    """
+    rid, env = str(body.get("report", "")), str(body.get("env", ""))
+    if env not in ENVS:
+        raise AppError("bad_env", env=env)
+    with LOCK:
+        reg = load_registry()
+        if not any(r["id"] == rid for r in reg["reports"]):
+            raise AppError("report_not_found", report=rid)
+        entry = reg["service"].setdefault(rid, {}).setdefault(env, {})
+        if entry.get("report_id"):
+            raise AppError("pbi_model_linked")
+        mid = str(body.get("model_id") or "").lower()
+        if mid:
+            entry["model_id"] = mid
+        else:
+            entry.pop("model_id", None)
+            if not entry:
+                reg["service"][rid].pop(env, None)
+        save_registry(reg)
+    return {}
+
+
+def _inventory_timer() -> None:
+    """Re-read the inventory now and then while signed in."""
+    time.sleep(90)
+    while True:
+        minutes = int(CONFIG.get("inventory_minutes") or 30)
+        try:
+            age = time.time() - INVENTORY_FILE.stat().st_mtime
+        except OSError:
+            age = 10 ** 9
+        if minutes > 0 and age >= minutes * 60 \
+                and AUTH.status()["signed_in"]:
+            with _INV_LOCK:
+                busy = INV["status"] == "running"
+                if not busy:
+                    INV.update(status="running", step="", done=0, total=0,
+                               started=now_iso(), finished=None,
+                               error=None)
+            if not busy:
+                _inventory_run()
+        time.sleep(60)
+
+
 ACTIONS = {
+    "pbi_refresh": act_pbi_refresh,
+    "pbi_set_password": act_pbi_set_password,
+    "pbi_set_model": act_pbi_set_model,
     "pbi_inventory": act_pbi_inventory,
     "pbi_inventory_get": act_pbi_inventory_get,
     "pbi_login": act_pbi_login,
@@ -3528,6 +3807,7 @@ def main() -> None:
     # First read of network report folders takes a while: warm the cache
     # before the page asks for it (after the one-time hash migration).
     threading.Thread(target=_warm_up, daemon=True).start()
+    threading.Thread(target=_inventory_timer, daemon=True).start()
     log.info("started %s on %s", __version__, url)
     if "--no-browser" not in sys.argv:
         webbrowser.open(url)
