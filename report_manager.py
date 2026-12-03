@@ -3367,6 +3367,8 @@ def _inventory_payload() -> dict:
         queue = list(REFRESH_QUEUE)
     return {"state": state, "data": data, "auth": AUTH.status(),
             "queue": queue, "running": sorted(_RUNNING),
+            "not_waited": sorted(_NOT_WAITED & _RUNNING),
+            "paused": QUEUE_PAUSED["on"],
             "window": _in_restore_window(),
             "parallel": max(1, int(CONFIG.get("refresh_parallel") or 1))}
 
@@ -3493,6 +3495,7 @@ def _watch_refresh(m: dict) -> None:
     finally:
         _WATCHED.discard(key)
         _RUNNING.discard(key)
+        _NOT_WAITED.discard(key)
         _QUEUE_WAKE.set()
 
 
@@ -3512,6 +3515,9 @@ def _start_refresh(m: dict) -> None:
 # gateway and YK-11 too much): at most "refresh_parallel" (1) running,
 # none started inside a Yuki-BI restore window.
 REFRESH_QUEUE: list[str] = []
+QUEUE_PAUSED = {"on": False}
+# Running refreshes the queue no longer waits for ("не ждать").
+_NOT_WAITED: set = set()
 _QUEUE_LOCK = threading.Lock()
 _QUEUE_WAKE = threading.Event()
 _RUNNING: set = set()
@@ -3536,8 +3542,9 @@ def _queue_worker() -> None:
             parallel = max(1, int(CONFIG.get("refresh_parallel") or 1))
             while True:
                 with _QUEUE_LOCK:
-                    if not REFRESH_QUEUE or len(_RUNNING) >= parallel \
-                            or _in_restore_window():
+                    busy = len(_RUNNING - _NOT_WAITED)
+                    if not REFRESH_QUEUE or busy >= parallel \
+                            or QUEUE_PAUSED["on"] or _in_restore_window():
                         break
                     mid = REFRESH_QUEUE.pop(0)
                 m = {x["id"]: x for x in
@@ -3586,6 +3593,61 @@ def act_pbi_queue_move(body: dict) -> dict:
                 REFRESH_QUEUE.insert(i, mid)
         queue = list(REFRESH_QUEUE)
     return {"queue": queue}
+
+
+def act_pbi_queue_pause(body: dict) -> dict:
+    """Pause / resume the queue: nothing new starts while paused."""
+    QUEUE_PAUSED["on"] = bool(body.get("paused"))
+    _QUEUE_WAKE.set()
+    return {"paused": QUEUE_PAUSED["on"]}
+
+
+def act_pbi_running(body: dict) -> dict:
+    """A running refresh: {"id", "action": cancel / pause / nowait}.
+
+    cancel - cancel it in the service; pause - cancel and put it at the
+    end of the queue; nowait - the queue stops waiting for it (it goes
+    on in the service).
+    """
+    mid = str(body.get("id") or "").lower()
+    action = str(body.get("action") or "")
+    if action == "nowait":
+        _NOT_WAITED.add(mid)
+        _QUEUE_WAKE.set()
+        return {}
+    m = {x["id"]: x for x in
+         (inventory_data() or {}).get("models", [])}.get(mid)
+    if m is None:
+        raise AppError("pbi_job_not_found")
+    try:
+        FAB.cancel_refresh(_ws_of(m), m["kind"], m["id"])
+    except pbi.PbiError as exc:
+        if exc.code == "pbi_nothing_running":
+            # Already over: the watcher / next reading shows the result.
+            _RUNNING.discard(mid)
+            _NOT_WAITED.discard(mid)
+            if action == "pause":
+                enqueue_refresh([mid])
+            _QUEUE_WAKE.set()
+            return {"over": True}
+        if m["kind"] == "model":
+            raise AppError("cancel_not_supported",
+                           detail=exc.params.get("message")
+                           or exc.params.get("error_code") or exc.code) \
+                from None
+        else:
+            raise
+    _RUNNING.discard(mid)
+    _NOT_WAITED.discard(mid)
+    hist = dict(m.get("history") or {})
+    last = dict(hist.get("last") or {})
+    last.update(status="Cancelled", end=now_iso())
+    hist["last"] = last
+    _update_inventory_model(mid, history=hist)
+    if action == "pause":
+        enqueue_refresh([mid])
+    _QUEUE_WAKE.set()
+    return {}
 
 
 def act_pbi_queue_clear(body: dict) -> dict:
@@ -4073,11 +4135,111 @@ def act_tg_test(body: dict) -> dict:
     return {}
 
 
+# ---------------------------------------------------- report usage
+#
+# Which reports are opened: the "Report Usage Metrics Model" Power BI
+# keeps in every workspace where someone opened "Usage metrics" (90
+# days of views). Read with DAX (executeQueries), cached for 6 hours.
+
+USAGE_FILE = APP_DIR / "pbi_usage.json"
+USAGE_TTL = 6 * 3600
+USAGE_MODEL = "report usage metrics model"
+_USAGE_LOCK = threading.Lock()
+USAGE_DAX_VIEWS = """EVALUATE
+SUMMARIZECOLUMNS(
+    Views[ReportGuid],
+    "views", SUM(Views[GranularViewsCount]),
+    "viewers", DISTINCTCOUNT(Views[UserGuid]),
+    "last", MAX(Views[Date]),
+    "views30", CALCULATE(SUM(Views[GranularViewsCount]),
+                         Views[Date] >= TODAY() - 30),
+    "viewers30", CALCULATE(DISTINCTCOUNT(Views[UserGuid]),
+                           Views[Date] >= TODAY() - 30)
+)"""
+USAGE_DAX_REPORTS = """EVALUATE
+SELECTCOLUMNS(Reports, "id", Reports[ReportGuid], "name", Reports[DisplayName])"""
+USAGE_DAX_RANGE = """EVALUATE
+ROW("first", MIN(Views[Date]), "last", MAX(Views[Date]))"""
+
+
+def _row(row: dict, name: str) -> Any:
+    """Value of a column of an executeQueries row ("[x]" or "T[x]")."""
+    for key, val in row.items():
+        if key == f"[{name}]" or key.endswith(f"[{name}]"):
+            return val
+    return None
+
+
+def _usage_read() -> dict:
+    data = inventory_data() or {}
+    models = data.get("models", [])
+    spaces = sorted({m["workspace"] for m in models
+                     if not m.get("personal")})
+    out: dict = {"date": now_iso(), "reports": [], "errors": [],
+                 "with_metrics": [], "without_metrics": [],
+                 "first": None, "last": None}
+    seen = set()
+    for m in models:
+        if m["name"].strip().lower() != USAGE_MODEL or m.get("personal"):
+            continue
+        ws = _ws_of(m)
+        seen.add(m["workspace"])
+        try:
+            names = {str(_row(r, "id") or "").lower(): _row(r, "name")
+                     for r in FAB.execute_dax(ws, m["id"], USAGE_DAX_REPORTS)}
+            rng = (FAB.execute_dax(ws, m["id"], USAGE_DAX_RANGE) or [{}])[0]
+            for key in ("first", "last"):
+                val = _row(rng, key)
+                if val and (out[key] is None or (val < out[key]
+                                                 if key == "first"
+                                                 else val > out[key])):
+                    out[key] = val
+            for r in FAB.execute_dax(ws, m["id"], USAGE_DAX_VIEWS):
+                rid = str(_row(r, "ReportGuid") or "").lower()
+                name = names.get(rid) or rid
+                if re.search(r"usage metrics", str(name), re.I):
+                    continue
+                out["reports"].append({
+                    "id": rid, "name": name, "workspace": m["workspace"],
+                    "workspace_id": m["workspace_id"],
+                    "views": int(_row(r, "views") or 0),
+                    "viewers": int(_row(r, "viewers") or 0),
+                    "views30": int(_row(r, "views30") or 0),
+                    "viewers30": int(_row(r, "viewers30") or 0),
+                    "last": _row(r, "last")})
+            out["with_metrics"].append(m["workspace"])
+        except pbi.PbiError as exc:
+            out["errors"].append(dict(_perr(exc), workspace=m["workspace"]))
+    out["without_metrics"] = [w for w in spaces if w not in seen]
+    return out
+
+
+def act_pbi_usage(body: dict) -> dict:
+    """Views of reports per workspace (cached; "force" re-reads)."""
+    with _USAGE_LOCK:
+        cached = None
+        try:
+            cached = load_json(USAGE_FILE)
+        except (OSError, ValueError):
+            pass
+        fresh = cached and USAGE_FILE.exists() and \
+            time.time() - USAGE_FILE.stat().st_mtime < USAGE_TTL
+        if fresh and not body.get("force"):
+            return cached
+        AUTH.token("pbi")
+        data = _usage_read()
+        write_json(USAGE_FILE, data)
+        return data
+
+
 ACTIONS = {
     "tg_test": act_tg_test,
     "pbi_refresh": act_pbi_refresh,
     "pbi_queue_clear": act_pbi_queue_clear,
     "pbi_queue_move": act_pbi_queue_move,
+    "pbi_queue_pause": act_pbi_queue_pause,
+    "pbi_running": act_pbi_running,
+    "pbi_usage": act_pbi_usage,
     "pbi_set_password": act_pbi_set_password,
     "pbi_set_model": act_pbi_set_model,
     "pbi_delete_connections": act_pbi_delete_connections,

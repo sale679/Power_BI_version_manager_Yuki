@@ -15,6 +15,7 @@
   --muted: #6b7286;
   --faint: #a3a9b8;
   --shadow: 0 1px 2px rgba(20, 24, 40, .05), 0 8px 24px rgba(20, 24, 40, .06);
+  --use-bar: #2f6fdb;
   --ok: #16a34a;      --ok-bg: #e8f7ee;
   --old: #d97706;     --old-bg: #fdf3e2;
   --chg: #6d4aff;     --chg-bg: #efebff;
@@ -34,6 +35,7 @@
     --muted: #9aa1b4;
     --faint: #687086;
     --shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 8px 24px rgba(0, 0, 0, .25);
+    --use-bar: #5b8def;
     --ok-bg: #12301f;  --old-bg: #33260e;  --chg-bg: #261f4a;
     --new-bg: #242a35; --bad-bg: #3a1717;  --code-bg: #12141b;
   }
@@ -326,7 +328,11 @@ table.nt input { accent-color: var(--go); width: 15px; height: 15px; }
 .nt-bar i { display: block; height: 100%; background: var(--go); transition: width .4s; }
 .modal.wide:has(#cnBody) { width: 1240px; }
 .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin: 4px 0 12px; }
-td.cpath { font-family: Consolas, monospace; font-size: 12px; word-break: break-all; max-width: 340px; }
+td.cpath { font-family: Consolas, monospace; font-size: 12px; overflow-wrap: anywhere; min-width: 150px; max-width: 300px; }
+.setwrap > div { min-width: 0; }
+.setsec { overflow-x: auto; }
+.setsec table.nt td:first-child { min-width: 170px; }
+.setsec table.nt td.num { white-space: normal; min-width: 120px; }
 .cused { font-size: 12.5px; margin-top: 4px; }
 .fixpanel { border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; margin: 0 0 14px; }
 .fixrow { display: flex; gap: 12px; align-items: flex-start; padding: 8px 0; border-top: 1px solid var(--line); }
@@ -335,6 +341,7 @@ td.cpath { font-family: Consolas, monospace; font-size: 12px; word-break: break-
 .qbox { border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; margin: 0 0 14px; background: var(--panel-2); }
 .qhead { font-size: 13px; margin-bottom: 6px; display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; }
 .qrow { display: flex; gap: 8px; align-items: center; padding: 5px 0; border-top: 1px solid var(--line); font-size: 13px; }
+.qhead .grow { flex: 1; }
 .qn { width: 22px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
 .oacard { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-top: 10px; background: var(--panel-2); }
 .oahead { font-size: 13.5px; margin-bottom: 4px; }
@@ -350,6 +357,30 @@ button.pbidot { border: 0; padding: 0; cursor: pointer; }
 .cfail { font-size: 12.5px; margin-top: 6px; color: var(--bad); font-weight: 600; }
 .cerr { word-break: break-word; max-width: 360px; white-space: normal; }
 #cnBody a { color: inherit; text-decoration: underline; text-decoration-color: var(--faint); }
+.setwrap { display: grid; grid-template-columns: 220px 1fr; gap: 22px; min-height: 440px; margin-top: 14px; }
+.setnav { display: flex; flex-direction: column; gap: 4px; border-right: 1px solid var(--line); padding-right: 14px; position: sticky; top: 46px; align-self: start; }
+.setnav button { text-align: left; border: 0; background: none; padding: 9px 11px; border-radius: 10px; color: var(--text); font: inherit; cursor: pointer; }
+.setnav button:hover { background: var(--line); }
+.setnav button small { display: block; color: var(--muted); font-size: 11.5px; margin-top: 1px; }
+.setnav button.on { background: var(--chg-bg); font-weight: 650; }
+.setnav button .cnt { float: right; font-weight: 650; font-size: 12px; color: var(--muted); }
+.setnav button .cnt.bad { color: var(--bad); }
+.setsec > h4:first-child { margin-top: 0; }
+.setsec .intro { color: var(--muted); font-size: 13px; margin: 0 0 14px; }
+@media (max-width: 760px) {
+  .setwrap { grid-template-columns: 1fr; }
+  .setnav { flex-direction: row; flex-wrap: wrap; border-right: 0; border-bottom: 1px solid var(--line); padding: 0 0 10px; position: static; }
+}
+.usebar { display: grid; grid-template-columns: minmax(160px, 34%) 1fr 92px; gap: 6px 12px; align-items: center; }
+.usebar .nm { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usebar .nm span { color: var(--muted); font-size: 12px; }
+.usebar .track { height: 14px; position: relative; }
+.usebar .fill { height: 14px; border-radius: 0 4px 4px 0; background: var(--use-bar); min-width: 2px; }
+.usebar .val { font-size: 12.5px; font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.usebar .val b { font-weight: 650; }
+.usebar .row { display: contents; }
+.usebar .row:hover .nm, .usebar .row:hover .val { color: var(--text); }
+.usebar .row:hover .fill { filter: brightness(1.12); }
 .nt-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 14px; }
 details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; margin-top: 10px; }
 
@@ -545,6 +576,8 @@ const ERR = {
   tg_not_configured: "Не найдены TELEGRAM_TOKEN / TELEGRAM_CHAT_ID (ищу в .env: ALERTS, updating_tables, PLAN\\Python).",
   tg_failed: p => `Telegram не принял сообщение: ${p.detail || ""}`,
   dataflow_consent: "Для обновления потоков данных нет разрешения: добавьте в Entra Dataflow.ReadWrite.All (Power BI Service → делегированные), затем значок «Power BI» → «Обновление потоков данных» и введите код. Модели обновляются и без него.",
+  cancel_not_supported: p => `Power BI не дал отменить обновление модели: на Pro отмена через API не поддерживается (только Premium). Можно нажать «не ждать» — очередь пойдёт дальше, а Service доделает его сам. ${p.detail ? "(" + p.detail + ")" : ""}`,
+  pbi_nothing_running: "Обновление уже закончилось.",
   pwd_incomplete: "Укажите логин, пароль и хотя бы одно подключение.",
   pwd_bad_connection: "Это подключение нельзя поменять через API (не шлюз YK-10) — обновите список подключений.",
   pwd_refresh_skipped: "Пропущено: смена пароля не прошла.",
@@ -1078,7 +1111,7 @@ const CONN_ST = {
   unused: ["s-bad", "не используется"],
   unknown: ["s-wait", "неизвестно — модели не прочитаны"],
 };
-let CONN = { tab: "conns", q: "", onlyBad: false, kind: "", data: null, state: null, timer: null };
+let CONN = { tab: "fix", q: "", onlyBad: false, kind: "", data: null, state: null, timer: null };
 
 function connChip() {
   const b = S.inventory || {};
@@ -1191,11 +1224,11 @@ function modelsTab(d) {
     const last = (m.history || {}).last;
     return `<tr><td><a href="${esc(modelUrl(m))}" target="_blank" rel="noopener"><b>${esc(m.name)}</b></a>${m.kind === "dataflow" ? ` <span class="muted">поток данных</span>` : ""}
         <div class="muted">${esc(m.personal ? "Моя рабочая область" : m.workspace)}${m.report && m.report !== m.name ? ` · в программе: ${esc(m.report)}` : ""}</div></td>
-      <td><span class="st ${cls}">${txt}</span>${det ? `<div class="muted cerr">${esc(det)}</div>` : ""}${(m.errors || []).length ? `<div class="muted cerr">${esc(m.errors.map(errText).join("; "))}</div>` : ""}</td>
-      <td class="num">${last ? shortDT(last.end || last.start) : "—"}${m.history && m.history.last_ok && last && m.history.last_ok !== last.end ? `<div class="muted">успешно ${shortDT(m.history.last_ok)}</div>` : ""}${gwRefresh(m.log)}</td>
-      <td>${(() => { const f = fixFor(m); return f ? `<div class="muted cerr"><b>${esc(f.title)}</b></div>${fixButtons(m, f)}`
-        : m.refreshable !== false ? `<div class="fixbtns"><button class="btn sm" data-cnref="${esc(m.id)}" ${String((last || {}).status || "").toLowerCase() === "unknown" ? "disabled" : ""}>Обновить</button></div>` : ""; })()}</td>
-      <td class="muted">${esc(schedText(m.schedule))}</td>
+      <td><span class="st ${cls}">${txt}</span>${det ? `<div class="muted cerr">${esc(det)}</div>` : ""}${(m.errors || []).length ? `<div class="muted cerr">${esc(m.errors.map(errText).join("; "))}</div>` : ""}
+        ${(() => { const f = fixFor(m); return f ? `<div class="muted cerr" style="margin-top:4px">что сделать: <b>${esc(f.title)}</b></div>${fixButtons(m, f)}`
+          : m.refreshable !== false ? `<div class="fixbtns"><button class="btn sm" data-cnref="${esc(m.id)}" ${String((last || {}).status || "").toLowerCase() === "unknown" ? "disabled" : ""}>Обновить</button></div>` : ""; })()}</td>
+      <td class="num">${last ? shortDT(last.end || last.start) : "—"}${m.history && m.history.last_ok && last && m.history.last_ok !== last.end ? `<div class="muted">успешно ${shortDT(m.history.last_ok)}</div>` : ""}${gwRefresh(m.log)}
+        ${m.schedule ? `<div class="muted">${esc(schedText(m.schedule))}</div>` : ""}</td>
       <td class="cpath">${m.sources.map(s => `<div>${esc(s.connection ? s.connection : s.path)}${s.connection ? ` <span class="muted">${esc(s.path)}</span>` : ""}</div>`).join("")}</td></tr>`;
   }).join("");
   const hidden = (d.hidden_models || []).filter(h => connMatch(h.workspace, h.report, ...(h.tables || []), ...(h.sources || [])))
@@ -1206,7 +1239,7 @@ function modelsTab(d) {
       <input type="search" id="cnQ" placeholder="Поиск: модель, рабочая область, источник" value="${esc(CONN.q)}" style="flex:1;min-width:200px">
       ${CONN.q || CONN.kind ? `<button class="btn sm" id="cnReset">✕ показать все</button>` : ""}
       <label class="check"><input type="checkbox" id="cnBad" ${CONN.onlyBad ? "checked" : ""}> только проблемные (${nbad})</label></div>
-    ${d.models.length ? `<table class="nt"><tr><th>Модель</th><th>Состояние</th><th>Последнее обновление</th><th>Что сделать</th><th>Расписание</th><th>Источники</th></tr>${rows || `<tr><td colspan="6" class="muted">ничего не найдено</td></tr>`}</table>`
+    ${d.models.length ? `<table class="nt"><tr><th>Модель</th><th>Состояние и что сделать</th><th>Обновление · расписание</th><th>Источники</th></tr>${rows || `<tr><td colspan="4" class="muted">ничего не найдено</td></tr>`}</table>`
       : `<div class="alert">${d.signed_in ? "Модели не получены — см. ошибки выше." : "Список моделей появится после входа в Power BI. Ниже — что видно по журналу шлюза."}</div>`}
     ${hidden.length ? `<h4>${d.models.length ? "Модели вне ваших рабочих областей" : "Модели по журналу шлюза"} (${hidden.length})</h4>
       <p class="muted" style="margin:-4px 0 8px">Шлюз обновлял их, но в Service они вам не видны — имени нет, узнать можно по таблицам.</p>
@@ -1224,15 +1257,79 @@ function queueBox(d) {
   if (!q.length && !run.length) return "";
   const byId = new Map(d.models.map(m => [m.id, m]));
   const label = id => { const m = byId.get(id); return m ? `<b>${esc(m.name)}</b> <span class="muted">${esc(m.workspace)}</span>` : esc(id); };
-  return `<div class="qbox"><div class="qhead"><b>Очередь обновлений</b> — идёт ${run.length}, ждут ${q.length}.
-      <span class="muted">${CONN.window ? "Сейчас окно restore Yuki-BI — следующие начнутся после него." : "Следующее начнётся, когда закончится текущее."}</span>
-      ${q.length ? `<button class="link" id="cnQClear">очистить</button>` : ""}</div>
-    ${run.map(id => `<div class="qrow"><span class="st s-run">идёт</span><span class="grow">${label(id)}</span></div>`).join("")}
+  const nw = new Set(CONN.notWaited || []);
+  const since = id => { const m = byId.get(id); const l = ((m || {}).history || {}).last || {}; return l.start ? ` <span class="muted">с ${shortDT(l.start)}</span>` : ""; };
+  return `<div class="qbox"><div class="qhead">Идёт ${run.length}, ждут ${q.length}.
+      <span class="muted grow">${CONN.paused ? "<b>Пауза</b> — новые не начинаются." : CONN.window ? "Сейчас окно restore Yuki-BI — следующие начнутся после него." : "Следующее начнётся, когда закончится текущее."}</span>
+      <button class="btn sm" id="cnQPause">${CONN.paused ? "▶ Продолжить" : "⏸ Пауза очереди"}</button>
+      ${q.length ? `<button class="btn sm" id="cnQClear">Очистить</button>` : ""}</div>
+    ${run.map(id => `<div class="qrow"><span class="st s-run">идёт</span><span class="grow">${label(id)}${since(id)}${nw.has(id) ? ` <span class="muted">· очередь не ждёт</span>` : ""}</span>
+      <button class="ibtn" data-qrun="pause" data-qid="${esc(id)}" title="Отменить и поставить в конец очереди — пойдёт по одному после текущих">⏸ пауза</button>
+      <button class="ibtn" data-qrun="cancel" data-qid="${esc(id)}" title="Отменить обновление">✕ отменить</button>
+      ${nw.has(id) ? "" : `<button class="ibtn" data-qrun="nowait" data-qid="${esc(id)}" title="Очередь пойдёт дальше, а Service доделает это обновление сам">не ждать</button>`}</div>`).join("")}
     ${q.map((id, i) => `<div class="qrow"><span class="qn">${i + 1}</span><span class="grow">${label(id)}</span>
       <button class="ibtn" data-qmv="first" data-qid="${esc(id)}" title="Обновить первым" ${i === 0 ? "disabled" : ""}>⤒ первым</button>
       <button class="ibtn" data-qmv="up" data-qid="${esc(id)}" title="Выше" ${i === 0 ? "disabled" : ""}>↑</button>
       <button class="ibtn" data-qmv="down" data-qid="${esc(id)}" title="Ниже" ${i === q.length - 1 ? "disabled" : ""}>↓</button>
       <button class="ibtn" data-qmv="remove" data-qid="${esc(id)}" title="Убрать из очереди">✕</button></div>`).join("")}</div>`;
+}
+
+const CONN_SECTIONS = [
+  ["fix", "Что исправить", "ошибки и что нажать"],
+  ["queue", "Очередь обновлений", "что идёт, что ждёт"],
+  ["models", "Обновления моделей", "состояние, расписание"],
+  ["conns", "Подключения", "кто использует, лишние"],
+  ["usage", "Использование отчётов", "что открывают чаще"]
+];
+let USAGE = { data: null, period: 30, loading: false, error: null };
+
+function usageTab() {
+  if (!USAGE.data && !USAGE.loading && !USAGE.error) { loadUsage(false); }
+  if (USAGE.loading && !USAGE.data) return `<p class="lead">Читаю метрики использования…</p>`;
+  if (USAGE.error && !USAGE.data) return `<div class="result err">${esc(errText(USAGE.error))}</div>`;
+  const u = USAGE.data, k = USAGE.period === 30 ? "views30" : "views", kv = USAGE.period === 30 ? "viewers30" : "viewers";
+  const rows = u.reports.filter(r => r[k] > 0).sort((a, b) => b[k] - a[k]);
+  const total = rows.reduce((t, r) => t + r[k], 0);
+  const max = rows.length ? rows[0][k] : 1;
+  const pct = v => total ? (100 * v / total) : 0;
+  const fmtPct = v => v >= 10 ? v.toFixed(0) + "%" : v >= 1 ? v.toFixed(1) + "%" : v > 0 ? "<1%" : "0%";
+  const chart = rows.length ? `<div class="usebar">${rows.map(r => `<div class="row" title="${esc(`${r.name} — ${r.workspace}\n${r[k]} просмотров (${fmtPct(pct(r[k]))} от всех) · ${r[kv]} ${plural(r[kv], "зритель", "зрителя", "зрителей")}\nпоследний просмотр: ${r.last ? fmtDate(r.last).split(" ")[0] : "—"}`)}">
+      <div class="nm">${esc(r.name)} <span>· ${esc(r.workspace)}</span></div>
+      <div class="track"><div class="fill" style="width:${Math.max(0.4, 100 * r[k] / max)}%"></div></div>
+      <div class="val"><b>${fmtPct(pct(r[k]))}</b> <span class="muted">· ${r[k]}</span></div></div>`).join("")}</div>`
+    : `<p class="muted">За этот период просмотров нет.</p>`;
+  return `<div class="nt-actions" style="margin:0 0 12px">
+      <button class="chip-filter ${USAGE.period === 30 ? "on" : ""}" data-uper="30">30 дней</button>
+      <button class="chip-filter ${USAGE.period === 90 ? "on" : ""}" data-uper="90">90 дней</button>
+      <span class="grow"></span>
+      <button class="btn sm" id="useRe" ${USAGE.loading ? "disabled" : ""}>${USAGE.loading ? "Читаю…" : "Перечитать"}</button></div>
+    <p class="lead" style="margin-bottom:12px">Доля просмотров отчётов${total ? ` — всего ${total} за ${USAGE.period} дней` : ""}. Число справа — просмотры, при наведении — зрители и последний просмотр.
+      Данные метрик Power BI ${u.last ? "по " + fmtDate(u.last).split(" ")[0] : ""} (обновляются раз в сутки).</p>
+    ${chart}
+    ${(u.without_metrics || []).length ? `<div class="alert" style="margin-top:14px">Нет данных по рабочим областям: <b>${esc(u.without_metrics.join(", "))}</b>.
+      Power BI собирает метрики, только если в области хоть раз открыли «Метрики использования»: откройте любой отчёт области → «⋯» → «Открыть метрики использования» — со следующего дня он появится здесь.</div>` : ""}
+    ${(u.errors || []).length ? `<div class="result err" style="margin-top:10px">${u.errors.map(e => esc(e.workspace + ": " + errText(e))).join("<br>")}</div>` : ""}`;
+}
+
+async function loadUsage(force) {
+  USAGE.loading = true; USAGE.error = null;
+  if (CONN.tab === "usage") drawConns();
+  try { USAGE.data = await api("pbi_usage", { force: !!force }); }
+  catch (e) { USAGE.error = e; }
+  USAGE.loading = false;
+  if (CONN.tab === "usage") drawConns();
+}
+
+function connCounts(d) {
+  const fix = d.models.filter(m => fixFor(m)).length + d.connections.filter(c => c.status === "unused").length;
+  const prob = d.models.filter(m => ["s-bad", "s-warn"].includes(modelState(m)[0])).length;
+  return {
+    fix: fix ? [fix, true] : null,
+    queue: (CONN.queue || []).length + (CONN.running || []).length ? [(CONN.running || []).length + "/" + (CONN.queue || []).length, false] : null,
+    models: [d.models.length + (d.hidden_models || []).length, false, prob],
+    conns: [d.connections.length, false],
+    usage: USAGE.data ? [USAGE.data.reports.length, false] : null
+  };
 }
 
 function drawConns() {
@@ -1252,21 +1349,33 @@ function drawConns() {
         Программа только читает — удалять подключения нужно в Service:
         <a href="https://app.powerbi.com/groups/me/gateways" target="_blank" rel="noopener">Управление подключениями и шлюзами</a>.</p>
       ${(d.errors || []).length ? `<div class="result err">${d.errors.map(e => esc(invErr(e))).join("<br>")}</div>` : ""}
-      ${queueBox(d)}
-      <div class="tabs">
-        <button class="chip-filter ${CONN.tab === "conns" ? "on" : ""}" data-cntab="conns">Подключения (${d.connections.length}${nUn ? `, не используется ${nUn}` : ""})</button>
-        <button class="chip-filter ${CONN.tab === "models" ? "on" : ""}" data-cntab="models">Обновления моделей (${d.models.length + (d.hidden_models || []).length}${nBad ? `, проблемных ${nBad}` : ""})</button>
-      </div>
-      ${fixPanel(d)}
-      ${CONN.tab === "conns" ? connTab(d) : modelsTab(d)}
+      <div class="setwrap"><nav class="setnav">${CONN_SECTIONS.map(([id, title, sub]) => {
+          const c = connCounts(d)[id];
+          return `<button data-cntab="${id}" class="${CONN.tab === id ? "on" : ""}">${c ? `<span class="cnt ${c[1] ? "bad" : ""}">${c[0]}</span>` : ""}${title}<small>${sub}${id === "models" && nBad ? ` · проблемных ${nBad}` : id === "conns" && nUn ? ` · лишних ${nUn}` : ""}</small></button>`;
+        }).join("")}</nav><div class="setsec">
+      ${CONN.tab === "fix" ? `<h4>Что исправить</h4>${fixPanel(d) || `<div class="result ok">Ошибок нет.</div>`}`
+        : CONN.tab === "queue" ? `<h4>Очередь обновлений</h4>${queueBox(d) || `<p class="muted">Очередь пуста. «Обновить» у модели или «Обновить все» в «Что исправить» ставят модели сюда — они пойдут по одному.</p>`}`
+        : CONN.tab === "conns" ? `<h4>Подключения</h4>${connTab(d)}`
+        : CONN.tab === "usage" ? `<h4>Использование отчётов</h4>${usageTab()}`
+        : `<h4>Обновления моделей</h4>${modelsTab(d)}`}
+      </div></div>
       ${CONN.tab === "conns" ? `<details><summary>Как понимать «не используется»</summary><div class="muted" style="margin-top:6px">
         Ни одна модель и ни один поток данных в ваших рабочих областях на это подключение не ссылается, и шлюз за последние 45 дней к его источнику не обращался.
         Модели в рабочих областях, где у вас нет роли, программе не видны, но их обновления через шлюз видны в журнале — поэтому такие подключения помечены «только по журналу шлюза», а не «не используется».
         Облачные подключения (не через шлюз) журнал не видит: для них решение только по списку моделей.</div></details>` : ""}`;
   }
   document.querySelectorAll("[data-cntab]").forEach(b => b.onclick = () => { CONN.tab = b.dataset.cntab; CONN.onlyBad = false; CONN.kind = ""; drawConns(); });
+  document.querySelectorAll("[data-uper]").forEach(b => b.onclick = () => { USAGE.period = +b.dataset.uper; drawConns(); });
+  if ($("#useRe")) $("#useRe").onclick = () => loadUsage(true);
   document.querySelectorAll("[data-cnref]").forEach(b => b.onclick = () => { b.disabled = true; refreshModels([b.dataset.cnref]); });
   document.querySelectorAll("[data-cnrefall]").forEach(b => b.onclick = () => { b.disabled = true; refreshModels(b.dataset.cnrefall.split(",")); });
+  if ($("#cnQPause")) $("#cnQPause").onclick = async () => { try { await api("pbi_queue_pause", { paused: !CONN.paused }); connPoll(); } catch (e) { toast(errText(e), true); } };
+  document.querySelectorAll("[data-qrun]").forEach(b => b.onclick = async () => {
+    b.disabled = true;
+    try { await api("pbi_running", { id: b.dataset.qid, action: b.dataset.qrun }); toast(b.dataset.qrun === "nowait" ? "Очередь больше не ждёт это обновление" : b.dataset.qrun === "pause" ? "Отменено и поставлено в конец очереди" : "Обновление отменено"); }
+    catch (e) { toast(errText(e), true); }
+    connPoll();
+  });
   document.querySelectorAll("[data-qmv]").forEach(b => b.onclick = async () => {
     try { CONN.queue = (await api("pbi_queue_move", { id: b.dataset.qid, action: b.dataset.qmv })).queue; drawConns(); } catch (e) { toast(errText(e), true); }
   });
@@ -1287,6 +1396,7 @@ async function connPoll() {
   try {
     const r = await api("pbi_inventory_get", {});
     CONN.data = r.data; CONN.state = r.state; CONN.queue = r.queue || []; CONN.running = r.running || []; CONN.window = r.window;
+    CONN.paused = r.paused; CONN.notWaited = r.not_waited || [];
   } catch (e) { return toast(errText(e), true); }
   drawConns();
   const refreshing = (CONN.queue || []).length || (CONN.data && CONN.data.models.some(m => String(((m.history || {}).last || {}).status || "").toLowerCase() === "unknown"));
@@ -1482,7 +1592,7 @@ function fixPanel(d) {
   d.models.forEach(m => { const f = fixFor(m); if (f) (groups[f.kind] = groups[f.kind] || { f, items: [] }).items.push(m); });
   const kinds = FIX_ORDER.filter(k => groups[k] && k !== "oauth" && k !== "dataflow");
   const cards = oauthTargets(d);
-  if (!kinds.length && !cards.length && !d.connections.some(c => c.status === "unused")) return d.models.length ? `<div class="result ok">Все модели обновляются без ошибок.</div>` : "";
+  if (!kinds.length && !cards.length && !d.connections.some(c => c.status === "unused")) return "";
   const oauth = cards.length ? `<div class="fixrow oarow"><div class="grow"><b>истёк вход OAuth</b> — ${cards.length} ${plural(cards.length, "место", "места", "мест")}, где войти заново
       <div class="muted">Через API вход OAuth не обновить — только вручную в браузере. По каждому месту — что именно нажать:</div>
       ${cards.map(oauthCard).join("")}</div></div>` : "";
@@ -1491,7 +1601,7 @@ function fixPanel(d) {
       <div class="muted">${esc(unused.slice(0, 8).map(c => c.name || c.path).join(", "))}${unused.length > 8 ? "…" : ""}</div>
       <div class="muted" style="margin-top:2px">Никто их не использует — можно удалить, чтобы список не путал.</div></div>
       <div class="fixbtns"><button class="btn sm danger" data-cndel="1">Удалить…</button></div></div>` : "";
-  return `<div class="fixpanel"><h4 style="margin-top:0">Что исправить</h4>${oauth}${kinds.map(k => {
+  return `<div class="fixpanel">${oauth}${kinds.map(k => {
     const g = groups[k], ids = g.items.filter(m => m.refreshable !== false).map(m => m.id);
     return `<div class="fixrow"><div class="grow"><b>${esc(g.f.title)}</b> — ${g.items.length} ${plural(g.items.length, "модель", "модели", "моделей")}
         <div class="muted">${esc(g.items.slice(0, 8).map(m => m.name + (m.workspace ? ` (${m.workspace})` : "")).join(", "))}${g.items.length > 8 ? "…" : ""}</div>
@@ -2438,8 +2548,32 @@ function historyModal(rid) {
 
 /* ---------- settings ---------- */
 let CFG = null, INFO = null, SAVED_CODES = new Set(), OPEN_HOWTO = new Set();
+const SET_SECTIONS = [
+  ["envs", "Среды", "папки отчётов, сервер внутри"],
+  ["pbi", "Power BI Service", "вход, публикация"],
+  ["refresh", "Обновления и Telegram", "очередь, рассылка"],
+  ["archive", "Архив и бэкапы", "прежние копии, убранные отчёты"],
+  ["dwh", "Обновление DWH", "базы, сверка — необязательно"],
+  ["general", "Общие", "параметр сервера, репозиторий"]
+];
+let SET_TAB = "envs";
+function setTab(id) {
+  SET_TAB = id;
+  document.querySelectorAll("[data-stab]").forEach(b => b.classList.toggle("on", b.dataset.stab === id));
+  document.querySelectorAll("[data-sec]").forEach(x => { x.style.display = x.dataset.sec === id ? "" : "none"; });
+}
+/* Which settings group holds the field an error is about. */
+function errTab(code) {
+  if (/^cfg_(no_envs|bad_code|dup_code|no_title|bad_kind|no_host)$|^bad_server$/.test(code)) return "envs";
+  if (code === "cfg_bad_guid") return "pbi";
+  if (code === "cfg_bad_keep") return "archive";
+  if (code === "cfg_bad_stale") return "dwh";
+  if (code === "cfg_bad_url") return "general";
+  return null;
+}
 
-async function settingsModal() {
+async function settingsModal(tab) {
+  if (tab) SET_TAB = tab;
   try {
     const res = await api("get_config", {});
     CFG = JSON.parse(JSON.stringify(res.config));
@@ -2459,6 +2593,9 @@ function readSettingsForm() {
   CFG.repo_url = $("#sRepo").value;
   CFG.schema_compare = { schemas: $("#sCmpSchemas").value, ignore: $("#sCmpIgnore").value };
   CFG.powerbi = { tenant_id: $("#sPbiTenant").value.trim(), client_id: $("#sPbiClient").value.trim() };
+  CFG.telegram = Object.assign(CFG.telegram || {}, { refresh_alerts: $("#sTgOn").checked, refresh_until: $("#sTgUntil").value.trim() || "10:00" });
+  CFG.refresh_parallel = Math.max(1, parseInt($("#sPar").value, 10) || 1);
+  CFG.inventory_minutes = Math.max(0, parseInt($("#sInvMin").value, 10) || 0);
   document.querySelectorAll("[data-ef]").forEach(el => {
     const env = CFG.envs[+el.dataset.ei];
     env[el.dataset.ef] = el.type === "checkbox" ? el.checked : el.value;
@@ -2518,27 +2655,18 @@ function drawSettings() {
       <div>${envTag(e.code || "?")} ${esc(e.title || "")}</div>
       <label class="check"><input type="checkbox" data-ei="${k}" data-ef="pbi_publish" ${e.pbi_publish ? "checked" : ""}> публиковать</label>
       <input type="text" data-ei="${k}" data-ef="pbi_workspace" value="${esc(e.pbi_workspace || "")}" placeholder="пусто — у каждого отчёта своя">`).join("");
+  const sec = (id, html) => `<div class="setsec" data-sec="${id}" style="${SET_TAB === id ? "" : "display:none"}">${html}</div>`;
+  const nav = SET_SECTIONS.map(([id, title, sub]) =>
+    `<button data-stab="${id}" class="${SET_TAB === id ? "on" : ""}">${title}<small>${sub}</small></button>`).join("");
   openModal(`<h3>Настройки</h3>
-    <p class="lead">Где лежат отчёты в каждой среде и какой сервер ставить внутри. Сохраняется в config.json рядом с приложением —
-      на другом компьютере просто укажите свои папки.</p>
-    <h4>Среды — в порядке продвижения (слева направо)</h4>
+    <div class="muted">Сохраняются в config.json рядом с приложением — на другом компьютере просто укажите свои папки.</div>
+    <div class="setwrap"><nav class="setnav">${nav}</nav><div>
+    ${sec("envs", `    <h4>Среды</h4>
+    <p class="intro">Где лежат отчёты и какой сервер ставить внутри. Порядок — порядок продвижения (слева направо в таблице).</p>
     ${envHtml}
     <button class="btn sm" data-sact="add">+ Добавить среду</button>
-    <h4>Общие</h4>
-    <div class="fgrid">
-      <div class="c4"><span class="flabel">Имя параметра сервера в модели</span><input type="text" id="sParam" value="${esc(CFG.server_param || "")}" placeholder="Сервер">
-        <div class="muted" style="margin-top:4px">как в expressions.tmdl: <code>expression ИМЯ = "dev"</code></div></div>
-      <div class="c6"><span class="flabel">Папка архива прежних копий</span><input type="text" id="sArch" value="${esc(CFG.archive_root || "")}" placeholder="${esc(INFO.archive_default)}">
-        <div class="muted" style="margin-top:4px">пусто — рядом с приложением. Для сетевой среды архив лежит на том же сервере.</div></div>
-      <div class="c2"><span class="flabel">Хранить копий</span><input type="text" id="sKeep" value="${esc(CFG.archive_keep ?? 10)}"></div>
-      <div class="c12"><span class="flabel">Хранить бэкапов рядом с копией (для сред с галочкой «Бэкап рядом»)</span><input type="text" id="sBackupKeep" value="${esc(CFG.backup_keep ?? 5)}" style="max-width:120px">
-        <div class="muted" style="margin-top:4px">прежняя копия становится папкой «backup_ГГГГ-ММ-ДД_…» рядом с отчётом; самые старые удаляются, когда бэкапов больше этого числа</div></div>
-      <div class="c12"><span class="flabel">Папка архива отчётов (убранных из работы)</span><input type="text" id="sRepArch" value="${esc(CFG.reports_archive_root || "")}" placeholder="${esc(INFO.reports_archive_default || "")}">
-        <div class="muted" style="margin-top:4px">сюда переезжают отчёты по кнопке «В архив». Для сетевой среды — папка «${esc(CFG.reports_archive_dir_name || "_archived_reports")}» на том же сервере.</div></div>
-      <div class="c12"><span class="flabel">Ссылка на репозиторий приложения (кнопка вверху)</span><input type="text" id="sRepo" value="${esc(CFG.repo_url || "")}" placeholder="https://github.com/user/repo">
-        <div class="muted" style="margin-top:4px">пусто — кнопка скрыта</div></div>
-    </div>
-    <h4>Power BI Service — публикация</h4>
+`)}
+    ${sec("pbi", `    <h4>Power BI Service</h4>
     <p class="muted" style="margin:-4px 0 10px">Для кнопок «Опубликовать» и «Сверить». Нужна регистрация приложения в Microsoft Entra ID
       (публичный клиент, без секрета) — инструкция в README.</p>
     <div class="fgrid">
@@ -2550,7 +2678,29 @@ function drawSettings() {
       «Привязать…» и подбирается по названию отчёта («Yuki BI» → рабочая область «Yuki BI»). Если все отчёты среды идут в одну
       рабочую область — впишите её, она будет выбрана сразу.</p>
     <div class="pbitable"><div class="hd">Среда</div><div class="hd"></div><div class="hd">Рабочая область по умолчанию (название или ID)</div>${pbiRows}</div>
-    <h4>Обновление DWH — необязательно</h4>
+`)}
+    ${sec("refresh", `<h4>Обновления и Telegram</h4>
+      <p class="intro">Очередь обновлений и утренняя рассылка о моделях, которые не обновились (окно «Подключения»).</p>
+      <div class="fgrid">
+        <div class="c12"><label class="check"><input type="checkbox" id="sTgOn" ${(CFG.telegram || {}).refresh_alerts === false ? "" : "checked"}> Сообщать в Telegram, если отчёт не обновился</label>
+          <div class="muted" style="margin-top:4px">бот ночных таблиц и ALERTS; ключи — из .env (ALERTS, updating_tables, PLAN\\Python). Только рабочие области, без «Usage Metrics».</div></div>
+        <div class="c4"><span class="flabel">Сообщать об ошибках до</span><input type="text" id="sTgUntil" value="${esc((CFG.telegram || {}).refresh_until || "10:00")}" placeholder="10:00"></div>
+        <div class="c4"><span class="flabel">Обновлений одновременно</span><input type="text" id="sPar" value="${esc(CFG.refresh_parallel ?? 1)}"></div>
+        <div class="c4"><span class="flabel">Перечитывать данные, мин</span><input type="text" id="sInvMin" value="${esc(CFG.inventory_minutes ?? 30)}">
+          <div class="muted" style="margin-top:4px">утром — раз в 15 мин; 0 — только по кнопке</div></div>
+      </div>`)}
+    ${sec("archive", `<h4>Архив и бэкапы</h4>
+      <p class="intro">Куда уходят прежние копии при замене и отчёты, убранные из работы.</p>
+      <div class="fgrid">
+      <div class="c6"><span class="flabel">Папка архива прежних копий</span><input type="text" id="sArch" value="${esc(CFG.archive_root || "")}" placeholder="${esc(INFO.archive_default)}">
+        <div class="muted" style="margin-top:4px">пусто — рядом с приложением. Для сетевой среды архив лежит на том же сервере.</div></div>
+      <div class="c2"><span class="flabel">Хранить копий</span><input type="text" id="sKeep" value="${esc(CFG.archive_keep ?? 10)}"></div>
+      <div class="c12"><span class="flabel">Хранить бэкапов рядом с копией (для сред с галочкой «Бэкап рядом»)</span><input type="text" id="sBackupKeep" value="${esc(CFG.backup_keep ?? 5)}" style="max-width:120px">
+        <div class="muted" style="margin-top:4px">прежняя копия становится папкой «backup_ГГГГ-ММ-ДД_…» рядом с отчётом; самые старые удаляются, когда бэкапов больше этого числа</div></div>
+      <div class="c12"><span class="flabel">Папка архива отчётов (убранных из работы)</span><input type="text" id="sRepArch" value="${esc(CFG.reports_archive_root || "")}" placeholder="${esc(INFO.reports_archive_default || "")}">
+        <div class="muted" style="margin-top:4px">сюда переезжают отчёты по кнопке «В архив». Для сетевой среды — папка «${esc(CFG.reports_archive_dir_name || "_archived_reports")}» на том же сервере.</div></div>
+      </div>`)}
+    ${sec("dwh", `    <h4>Обновление DWH — необязательно</h4>
     <div class="muted" style="margin:-4px 0 10px">Вверху страницы покажется дата и время последнего обновления каждой базы.
       Вход — под вашей учёткой Windows; SQL-логин указывайте, только если Windows-вход не пускает.</div>
     ${(CFG.dwh || []).map((d, k) => `<div class="envcard">
@@ -2579,10 +2729,21 @@ function drawSettings() {
       <div class="c4"><span class="flabel">Схемы для сверки структуры</span><input type="text" id="sCmpSchemas" value="${esc((CFG.schema_compare || {}).schemas || "core,mart")}" placeholder="core,mart"></div>
       <div class="c8"><span class="flabel">Не сверять объекты (шаблоны LIKE через запятую)</span><input type="text" id="sCmpIgnore" value="${esc((CFG.schema_compare || {}).ignore || "")}" placeholder="%[_]bak[_]%"></div>
     </div>
+`)}
+    ${sec("general", `<h4>Общие</h4>
+      <div class="fgrid">
+      <div class="c4"><span class="flabel">Имя параметра сервера в модели</span><input type="text" id="sParam" value="${esc(CFG.server_param || "")}" placeholder="Сервер">
+        <div class="muted" style="margin-top:4px">как в expressions.tmdl: <code>expression ИМЯ = "dev"</code></div></div>
+      <div class="c12"><span class="flabel">Ссылка на репозиторий приложения (кнопка вверху)</span><input type="text" id="sRepo" value="${esc(CFG.repo_url || "")}" placeholder="https://github.com/user/repo">
+        <div class="muted" style="margin-top:4px">пусто — кнопка скрыта</div></div>
+      </div>
     <div class="muted" style="margin-top:14px">Этот компьютер: ${esc(INFO.computer)} · ${esc(INFO.user)} · IP ${esc(INFO.ips.join(", ") || "—")} · приложение ${esc(INFO.version)} в ${esc(INFO.app_dir)}</div>
+`)}
+    </div></div>
     <div class="foot"><button class="btn" id="sNo">Отмена</button><button class="btn primary" id="sYes">Сохранить</button></div>`, true);
   $("#sNo").onclick = closeModal;
   $("#sYes").onclick = saveSettings;
+  document.querySelectorAll("[data-stab]").forEach(b => b.onclick = () => setTab(b.dataset.stab));
   document.querySelectorAll("[data-redraw]").forEach(el => el.onchange = () => { readSettingsForm(); drawSettings(); });
 }
 
@@ -2658,6 +2819,8 @@ async function saveSettings() {
     load();
   } catch (e) {
     $("#sYes").disabled = false;
+    const tab = errTab(e.code);
+    if (tab) setTab(tab);
     if (!e.silent) toast(errText(e), true);
   }
 }
@@ -2734,10 +2897,10 @@ document.addEventListener("click", async ev => {
     if (act === "copy") return copyModal(r, e);
     if (act === "fix") return fixModal(r, e);
     if (act === "history") return historyModal(r);
-    if (act === "settings") return settingsModal();
+    if (act === "settings") return settingsModal(b.dataset.tab);
     if (act === "compare") return compareModal(false);
     if (act === "nightly") return nightlyModal();
-    if (act === "conns") { CONN.q = ""; CONN.kind = ""; CONN.onlyBad = false; return connModal(); }
+    if (act === "conns") { CONN.q = ""; CONN.kind = ""; CONN.onlyBad = false; CONN.tab = "fix"; return connModal(); }
     if (act === "pickmodel") return pickModelModal(r, e);
     if (act === "refdot") { CONN.tab = "models"; CONN.q = v || ""; CONN.kind = ""; CONN.onlyBad = false; return connModal(); }
     if (act === "pbimenu") return k ? jobModal(k, null) : pbiModal();

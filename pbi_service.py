@@ -742,6 +742,49 @@ class Fabric:
         rows = ((data or {}).get("value") or [])[:10]
         return _history(rows, "")
 
+    def execute_dax(self, ws: dict, dataset: str, dax: str) -> list[dict]:
+        """Rows of a DAX query (executeQueries; needs Build on the model)."""
+        _, _, data = self._call(
+            "POST", f"{self._group(ws)}/datasets/{dataset}/executeQueries",
+            {"queries": [{"query": dax}],
+             "serializerSettings": {"includeNulls": True}}, audience="pbi")
+        res = ((data or {}).get("results") or [{}])[0]
+        if res.get("error"):
+            raise PbiError("pbi_dax_failed",
+                           message=str(res["error"])[:400])
+        return ((res.get("tables") or [{}])[0]).get("rows") or []
+
+    def cancel_refresh(self, ws: dict, kind: str, item: str) -> None:
+        """Cancel the running refresh of a dataset or dataflow.
+
+        Dataflows: the running transaction is cancelled. Datasets: only
+        refreshes Power BI lets cancel (enhanced refresh, Premium); on
+        Pro the service answers with an error, raised as is.
+        """
+        g = self._group(ws)
+        if kind == "dataflow":
+            _, _, data = self._call(
+                "GET", f"{g}/dataflows/{item}/transactions",
+                audience="pbi")
+            rows = (data or {}).get("value") or []
+            run = [r for r in rows if str(r.get("status", "")).lower()
+                   in ("inprogress", "notstarted", "unknown", "")]
+            if not run:
+                raise PbiError("pbi_nothing_running")
+            self._call("POST",
+                       f"{g}/dataflows/transactions/{run[0]['id']}/cancel",
+                       audience="dataflow")
+            return
+        _, _, data = self._call(
+            "GET", f"{g}/datasets/{item}/refreshes?$top=1", audience="pbi")
+        rows = (data or {}).get("value") or []
+        if not rows or str(rows[0].get("status", "")).lower() not in (
+                "unknown", "inprogress", "notstarted"):
+            raise PbiError("pbi_nothing_running")
+        rid = rows[0].get("requestId") or rows[0].get("id")
+        self._call("DELETE", f"{g}/datasets/{item}/refreshes/{rid}",
+                   audience="pbi")
+
     def schedule(self, ws: dict, model: str) -> Optional[dict]:
         _, _, data = self._call(
             "GET", f"{self._group(ws)}/datasets/{model}/refreshSchedule",

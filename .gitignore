@@ -26,3 +26,4 @@ pbi_token.bin
 pbi_inventory.json
 gateway_logs_cache.json
 pbi_notify_state.json
+pbi_usage.json
