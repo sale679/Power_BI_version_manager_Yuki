@@ -3406,7 +3406,8 @@ def inventory_brief() -> dict:
         failed = 0
         for m in d.get("models", []):
             last = (m.get("history") or {}).get("last") or {}
-            if str(last.get("status", "")).lower() in ("failed", "error"):
+            if str(last.get("status", "")).lower() in ("failed", "error") \
+                    and not on_demand(m):
                 failed += 1
         failed += sum(1 for h in d.get("hidden_models", [])
                       if (h.get("refresh") or {}).get("last_failed"))
@@ -3706,7 +3707,8 @@ def act_pbi_set_password(body: dict) -> dict:
         for cid in ids:
             for m in data.get("models", []):
                 last = (m.get("history") or {}).get("last") or {}
-                if last.get("error_code") != CRED_ERROR or m["id"] in seen:
+                if last.get("error_code") != CRED_ERROR or m["id"] in seen \
+                        or on_demand(m):
                     continue
                 if any(s.get("connection_id") == cid for s in m["sources"]):
                     seen.add(m["id"])
@@ -4084,7 +4086,7 @@ def notify_refresh_failures(data: Optional[dict]) -> int:
                                                             "error"):
                 continue
             if re.search(r"usage metrics", m.get("name", ""), re.I) \
-                    or m.get("personal") \
+                    or on_demand(m) or m.get("personal") \
                     or NOT_PROD_WS.search(m.get("workspace", "")):
                 continue
             when = _utc(last.get("end") or last.get("start") or "")
@@ -4118,6 +4120,16 @@ def notify_refresh_failures(data: Optional[dict]) -> int:
             state.update(keys)
             write_json(NOTIFY_STATE, state)
         return len(new)
+
+
+def on_demand(m: dict) -> bool:
+    """Refreshed on request: schedule off (model) / last refresh by hand
+    (dataflow - no schedule through the API). Same rule as the UI."""
+    if m.get("kind") == "dataflow":
+        last = (m.get("history") or {}).get("last") or {}
+        return str(last.get("type") or "") == "OnDemand"
+    sch = m.get("schedule")
+    return bool(sch) and sch.get("enabled") is False
 
 
 def _notify_safe() -> None:

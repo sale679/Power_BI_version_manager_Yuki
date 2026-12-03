@@ -342,6 +342,8 @@ td.cpath { font-family: Consolas, monospace; font-size: 12px; overflow-wrap: any
 .qhead { font-size: 13px; margin-bottom: 6px; display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; }
 .qrow { display: flex; gap: 8px; align-items: center; padding: 5px 0; border-top: 1px solid var(--line); font-size: 13px; }
 .qhead .grow { flex: 1; }
+.odblock { border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; margin-top: 14px; }
+.odblock summary { color: var(--text); font-size: 13.5px; margin: 0; }
 .qn { width: 22px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
 .oacard { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-top: 10px; background: var(--panel-2); }
 .oahead { font-size: 13.5px; margin-bottom: 4px; }
@@ -1222,7 +1224,7 @@ function modelsTab(d) {
   }).filter(x => !CONN.onlyBad || x.bad);
   const rows = ms.map(({ m, cls, txt, det }) => {
     const last = (m.history || {}).last;
-    return `<tr><td><a href="${esc(modelUrl(m))}" target="_blank" rel="noopener"><b>${esc(m.name)}</b></a>${m.kind === "dataflow" ? ` <span class="muted">поток данных</span>` : ""}
+    return `<tr><td><a href="${esc(modelUrl(m))}" target="_blank" rel="noopener"><b>${esc(m.name)}</b></a>${m.kind === "dataflow" ? ` <span class="muted">поток данных</span>` : ""}${onDemand(m) ? ` <span class="pill" title="Автообновление выключено — обновляется по запросу">по запросу</span>` : ""}
         <div class="muted">${esc(m.personal ? "Моя рабочая область" : m.workspace)}${m.report && m.report !== m.name ? ` · в программе: ${esc(m.report)}` : ""}</div></td>
       <td><span class="st ${cls}">${txt}</span>${det ? `<div class="muted cerr">${esc(det)}</div>` : ""}${(m.errors || []).length ? `<div class="muted cerr">${esc(m.errors.map(errText).join("; "))}</div>` : ""}
         ${(() => { const f = fixFor(m); return f ? `<div class="muted cerr" style="margin-top:4px">что сделать: <b>${esc(f.title)}</b></div>${fixButtons(m, f)}`
@@ -1233,7 +1235,7 @@ function modelsTab(d) {
   }).join("");
   const hidden = (d.hidden_models || []).filter(h => connMatch(h.workspace, h.report, ...(h.tables || []), ...(h.sources || [])))
     .filter(h => !CONN.onlyBad || (h.refresh && h.refresh.last_failed));
-  const nbad = d.models.filter(m => ["s-bad", "s-warn"].includes(modelState(m)[0])).length
+  const nbad = d.models.filter(m => !onDemand(m) && ["s-bad", "s-warn"].includes(modelState(m)[0])).length
     + (d.hidden_models || []).filter(h => h.refresh && h.refresh.last_failed).length;
   return `<div class="nt-actions" style="margin:0 0 10px">
       <input type="search" id="cnQ" placeholder="Поиск: модель, рабочая область, источник" value="${esc(CONN.q)}" style="flex:1;min-width:200px">
@@ -1321,7 +1323,7 @@ async function loadUsage(force) {
 }
 
 function connCounts(d) {
-  const fix = d.models.filter(m => fixFor(m)).length + d.connections.filter(c => c.status === "unused").length;
+  const fix = d.models.filter(m => !onDemand(m) && fixFor(m)).length + d.connections.filter(c => c.status === "unused").length;
   const prob = d.models.filter(m => ["s-bad", "s-warn"].includes(modelState(m)[0])).length;
   return {
     fix: fix ? [fix, true] : null,
@@ -1342,7 +1344,7 @@ function drawConns() {
     body.innerHTML = head + (running ? "" : `<p class="lead">Данных ещё нет — нажмите «Обновить данные».</p>`);
   } else {
     const nUn = d.connections.filter(c => c.status === "unused").length;
-    const nBad = d.models.filter(m => ["s-bad", "s-warn"].includes(modelState(m)[0])).length
+    const nBad = d.models.filter(m => !onDemand(m) && ["s-bad", "s-warn"].includes(modelState(m)[0])).length
       + (d.hidden_models || []).filter(h => h.refresh && h.refresh.last_failed).length;
     body.innerHTML = head + `
       <p class="lead">Проверено ${fmtDate(d.date)}${d.user ? ` · ${esc(d.user)}` : " · без входа в Power BI"}${d.log ? ` · журнал шлюза с ${shortDT(d.log.since)}` : ""}.
@@ -1365,6 +1367,7 @@ function drawConns() {
         Облачные подключения (не через шлюз) журнал не видит: для них решение только по списку моделей.</div></details>` : ""}`;
   }
   document.querySelectorAll("[data-cntab]").forEach(b => b.onclick = () => { CONN.tab = b.dataset.cntab; CONN.onlyBad = false; CONN.kind = ""; drawConns(); });
+  document.querySelectorAll(".odblock").forEach(x => x.ontoggle = () => { CONN.odOpen = x.open; });
   document.querySelectorAll("[data-uper]").forEach(b => b.onclick = () => { USAGE.period = +b.dataset.uper; drawConns(); });
   if ($("#useRe")) $("#useRe").onclick = () => loadUsage(true);
   document.querySelectorAll("[data-cnref]").forEach(b => b.onclick = () => { b.disabled = true; refreshModels([b.dataset.cnref]); });
@@ -1587,12 +1590,36 @@ async function delProgress(id) {
 }
 
 /* Summary at the top of the window: groups of problems with one button each. */
+/* Refreshed on request: the schedule is switched off on purpose (models)
+   or the last refresh was started by hand (dataflows - Power BI gives no
+   dataflow schedule through the API). Never refreshed in bulk. */
+function onDemand(m) {
+  if (m.kind === "dataflow") return String((((m.history || {}).last) || {}).type || "") === "OnDemand";
+  return !!m.schedule && m.schedule.enabled === false;
+}
+
+function onDemandBlock(d) {
+  const list = d.models.filter(m => onDemand(m) && m.refreshable !== false && (m.history || {}).last)
+    .sort((a, b) => (modelState(a)[0] === "s-bad" ? 0 : 1) - (modelState(b)[0] === "s-bad" ? 0 : 1) || a.name.localeCompare(b.name));
+  if (!list.length) return "";
+  const bad = list.filter(m => modelState(m)[0] === "s-bad").length;
+  return `<details class="odblock" ${CONN.odOpen ? "open" : ""}><summary><b>Обновляются по запросу</b> — ${list.length}${bad ? `, из них с ошибкой последнего обновления ${bad}` : ""}</summary>
+    <div class="muted" style="margin:6px 0 8px">Автообновление у них выключено специально, поэтому в «Обновить все» и в Telegram они не попадают. Обновляйте по одной, когда нужно.</div>
+    ${list.map(m => { const [cls, txt, det] = modelState(m); const last = (m.history || {}).last || {};
+      return `<div class="qrow"><span class="grow"><b>${esc(m.name)}</b> <span class="muted">${esc(m.workspace)}${m.kind === "dataflow" ? " · поток данных" : ""}</span>
+        ${cls === "s-bad" && det ? `<div class="muted cerr">${esc(det)}</div>` : ""}</span>
+        <span class="st ${cls}" title="${esc(det || "")}">${esc(txt)}</span><span class="muted" style="min-width:96px;text-align:right">${shortDT(last.end || last.start)}</span>
+        <button class="ibtn" data-cnref="${esc(m.id)}" ${(CONN.queue || []).includes(m.id) || String(last.status || "").toLowerCase() === "unknown" ? "disabled" : ""}>Обновить</button></div>`; }).join("")}
+  </details>`;
+}
+
 function fixPanel(d) {
   const groups = {};
-  d.models.forEach(m => { const f = fixFor(m); if (f) (groups[f.kind] = groups[f.kind] || { f, items: [] }).items.push(m); });
+  d.models.forEach(m => { if (onDemand(m)) return; const f = fixFor(m); if (f) (groups[f.kind] = groups[f.kind] || { f, items: [] }).items.push(m); });
   const kinds = FIX_ORDER.filter(k => groups[k] && k !== "oauth" && k !== "dataflow");
   const cards = oauthTargets(d);
-  if (!kinds.length && !cards.length && !d.connections.some(c => c.status === "unused")) return "";
+  const od = onDemandBlock(d);
+  if (!kinds.length && !cards.length && !d.connections.some(c => c.status === "unused")) return od ? `<div class="result ok">Ошибок у моделей с автообновлением нет.</div>${od}` : "";
   const oauth = cards.length ? `<div class="fixrow oarow"><div class="grow"><b>истёк вход OAuth</b> — ${cards.length} ${plural(cards.length, "место", "места", "мест")}, где войти заново
       <div class="muted">Через API вход OAuth не обновить — только вручную в браузере. По каждому месту — что именно нажать:</div>
       ${cards.map(oauthCard).join("")}</div></div>` : "";
@@ -1612,7 +1639,7 @@ function fixPanel(d) {
         ${g.f.refresh && ids.length ? `<button class="btn sm" data-cnrefall="${esc(ids.join(","))}">Обновить ${ids.length > 1 ? "все " + ids.length : ""}</button>` : ""}
         <button class="btn sm" data-cnshow="${esc(g.f.kind)}">Показать</button>
       </div></div>`;
-  }).join("")}</div>`;
+  }).join("")}${del}</div>${od}`;
 }
 
 async function refreshModels(ids) {
@@ -2553,7 +2580,7 @@ const SET_SECTIONS = [
   ["pbi", "Power BI Service", "вход, публикация"],
   ["refresh", "Обновления и Telegram", "очередь, рассылка"],
   ["archive", "Архив и бэкапы", "прежние копии, убранные отчёты"],
-  ["dwh", "Обновление DWH", "базы, сверка — необязательно"],
+  ["nightly", "Базы и ночные таблицы", "бэкап Yuki-BI / ZUP-BI, окна"],
   ["general", "Общие", "параметр сервера, репозиторий"]
 ];
 let SET_TAB = "envs";
@@ -2567,7 +2594,7 @@ function errTab(code) {
   if (/^cfg_(no_envs|bad_code|dup_code|no_title|bad_kind|no_host)$|^bad_server$/.test(code)) return "envs";
   if (code === "cfg_bad_guid") return "pbi";
   if (code === "cfg_bad_keep") return "archive";
-  if (code === "cfg_bad_stale") return "dwh";
+  if (code === "cfg_bad_stale") return "nightly";
   if (code === "cfg_bad_url") return "general";
   return null;
 }
@@ -2591,7 +2618,11 @@ function readSettingsForm() {
   CFG.backup_keep = $("#sBackupKeep").value;
   CFG.reports_archive_root = $("#sRepArch").value;
   CFG.repo_url = $("#sRepo").value;
-  CFG.schema_compare = { schemas: $("#sCmpSchemas").value, ignore: $("#sCmpIgnore").value };
+  CFG.nightly = Object.assign(CFG.nightly || {}, {
+    script: $("#sNtScript").value.trim(), python: $("#sNtPython").value.trim(), alert_state: $("#sNtAlert").value.trim(),
+    restore_hours: $("#sNtHours").value.split(/[,; ]+/).map(x => parseInt(x, 10)).filter(x => x >= 0 && x < 24),
+    window_minutes: Math.max(0, parseInt($("#sNtWin").value, 10) || 30)
+  });
   CFG.powerbi = { tenant_id: $("#sPbiTenant").value.trim(), client_id: $("#sPbiClient").value.trim() };
   CFG.telegram = Object.assign(CFG.telegram || {}, { refresh_alerts: $("#sTgOn").checked, refresh_until: $("#sTgUntil").value.trim() || "10:00" });
   CFG.refresh_parallel = Math.max(1, parseInt($("#sPar").value, 10) || 1);
@@ -2700,36 +2731,23 @@ function drawSettings() {
       <div class="c12"><span class="flabel">Папка архива отчётов (убранных из работы)</span><input type="text" id="sRepArch" value="${esc(CFG.reports_archive_root || "")}" placeholder="${esc(INFO.reports_archive_default || "")}">
         <div class="muted" style="margin-top:4px">сюда переезжают отчёты по кнопке «В архив». Для сетевой среды — папка «${esc(CFG.reports_archive_dir_name || "_archived_reports")}» на том же сервере.</div></div>
       </div>`)}
-    ${sec("dwh", `    <h4>Обновление DWH — необязательно</h4>
-    <div class="muted" style="margin:-4px 0 10px">Вверху страницы покажется дата и время последнего обновления каждой базы.
-      Вход — под вашей учёткой Windows; SQL-логин указывайте, только если Windows-вход не пускает.</div>
-    ${(CFG.dwh || []).map((d, k) => `<div class="envcard">
-      <div class="top"><b>${esc(d.title || "Новая база")}</b><div class="grow"></div>
-        <button class="ibtn" data-sact="dwhdel" data-ei="${k}" title="Убрать">${ICON.x}</button></div>
+    ${sec("nightly", `<h4>Базы из бэкапа и ночные таблицы</h4>
+      <p class="intro">Yuki-BI и ZUP-BI на YK-11 восстанавливаются из бэкапа по расписанию. Отсюда — лампочки свежести баз вверху,
+        окно «Ночные таблицы» и паузы: в окна восстановления программа не запускает обновления.</p>
       <div class="fgrid">
-        <div class="c3"><span class="flabel">Название</span><input type="text" data-di="${k}" data-df="title" value="${esc(d.title || "")}" placeholder="DWH прод"></div>
-        <div class="c4"><span class="flabel">SQL Server</span><input type="text" data-di="${k}" data-df="server" value="${esc(d.server || "")}" placeholder="YK-11"></div>
-        <div class="c3"><span class="flabel">База</span><input type="text" data-di="${k}" data-df="database" value="${esc(d.database || "")}" placeholder="Yuki-BI"></div>
-        <div class="c2"><span class="flabel">Тревога через, ч</span><input type="text" data-di="${k}" data-df="stale_hours" value="${esc(d.stale_hours ?? 24)}"></div>
-        <div class="c3"><span class="flabel">SQL-логин (необязательно)</span><input type="text" data-di="${k}" data-df="user" value="${esc(d.user || "")}" placeholder="пусто — Windows"></div>
-        <div class="c3"><span class="flabel">Пароль</span><input type="password" data-di="${k}" data-df="password" value="" placeholder="${d.has_password ? "сохранён — оставьте пустым" : ""}"
-          style="width:100%;border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:8px;padding:6px 9px;font:inherit"></div>
-        <div class="c6" style="display:flex;align-items:flex-end;justify-content:flex-end">
-          <button class="btn sm" data-sact="dwhtest" data-ei="${k}">${ICON.check}Проверить</button></div>
-        <div class="c12"><span class="flabel">Папка с кодом DWH (git), необязательно — для сверки версии кода</span>
-          <input type="text" data-di="${k}" data-df="code_path" value="${esc(d.code_path || "")}" placeholder="E:\\DWH  или  \\\\YK-11\\share\\DWH"></div>
-        <div class="c12"><span class="flabel">Запрос (необязательно) — одна строка с колонкой last_update; errors и running — по желанию</span>
-          <textarea data-di="${k}" data-df="query" rows="2" style="width:100%;font:12px Consolas,monospace" placeholder="пусто — из raw.etl_log: последняя успешная загрузка, ошибки и идущие шаги последнего прогона">${esc(d.query || "")}</textarea></div>
-      </div>
-      <div class="testres" id="dr${k}"></div>
-    </div>`).join("")}
-    <button class="btn sm" data-sact="dwhadd">+ Добавить базу</button>
-    <div class="fgrid" style="margin-top:12px">
-      <div class="c12 muted" style="margin-bottom:-4px">Сверка DWH: первая база — эталон, остальные сравниваются с ней по структуре (таблицы, вью, колонки) и по версии кода.</div>
-      <div class="c4"><span class="flabel">Схемы для сверки структуры</span><input type="text" id="sCmpSchemas" value="${esc((CFG.schema_compare || {}).schemas || "core,mart")}" placeholder="core,mart"></div>
-      <div class="c8"><span class="flabel">Не сверять объекты (шаблоны LIKE через запятую)</span><input type="text" id="sCmpIgnore" value="${esc((CFG.schema_compare || {}).ignore || "")}" placeholder="%[_]bak[_]%"></div>
-    </div>
-`)}
+        <div class="c12"><span class="flabel">Скрипт перезапуска ночных таблиц (rerun_nightly.py)</span>
+          <input type="text" id="sNtScript" value="${esc((CFG.nightly || {}).script || "")}" placeholder="E:\Power BI\PythonScripts\pythonProject\RERUN_NIGHTLY\rerun_nightly.py"></div>
+        <div class="c12"><span class="flabel">Python для этого скрипта (с pyodbc и python-dotenv)</span>
+          <input type="text" id="sNtPython" value="${esc((CFG.nightly || {}).python || "")}" placeholder="пусто — тот же, что у программы"></div>
+        <div class="c12"><span class="flabel">Файл состояния мониторинга ALERTS (alert_state.json)</span>
+          <input type="text" id="sNtAlert" value="${esc((CFG.nightly || {}).alert_state || "")}" placeholder="E:\Power BI\PythonScripts\pythonProject\ALERTS\alert_state.json"></div>
+        <div class="c6"><span class="flabel">Часы восстановления Yuki-BI (через запятую)</span>
+          <input type="text" id="sNtHours" value="${esc(((CFG.nightly || {}).restore_hours || [1, 7, 13, 19]).join(", "))}" placeholder="1, 7, 13, 19">
+          <div class="muted" style="margin-top:4px">SQL Agent job «Copy Restore…» на YK-11</div></div>
+        <div class="c6"><span class="flabel">Окно вокруг восстановления, мин (±)</span>
+          <input type="text" id="sNtWin" value="${esc((CFG.nightly || {}).window_minutes ?? 30)}">
+          <div class="muted" style="margin-top:4px">30 — окна 00:30–01:30, 06:30–07:30, 12:30–13:30, 18:30–19:30</div></div>
+      </div>`)}
     ${sec("general", `<h4>Общие</h4>
       <div class="fgrid">
       <div class="c4"><span class="flabel">Имя параметра сервера в модели</span><input type="text" id="sParam" value="${esc(CFG.server_param || "")}" placeholder="Сервер">
