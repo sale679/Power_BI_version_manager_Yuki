@@ -544,6 +544,7 @@ const ERR = {
   del_not_unused: p => `«${p.connection || ""}» уже не помечено как неиспользуемое — нажмите «Обновить данные» и проверьте ещё раз.`,
   tg_not_configured: "Не найдены TELEGRAM_TOKEN / TELEGRAM_CHAT_ID (ищу в .env: ALERTS, updating_tables, PLAN\\Python).",
   tg_failed: p => `Telegram не принял сообщение: ${p.detail || ""}`,
+  dataflow_consent: "Для обновления потоков данных нет разрешения: добавьте в Entra Dataflow.ReadWrite.All (Power BI Service → делегированные), затем значок «Power BI» → «Обновление потоков данных» и введите код. Модели обновляются и без него.",
   pwd_incomplete: "Укажите логин, пароль и хотя бы одно подключение.",
   pwd_bad_connection: "Это подключение нельзя поменять через API (не шлюз YK-10) — обновите список подключений.",
   pwd_refresh_skipped: "Пропущено: смена пароля не прошла.",
@@ -894,8 +895,8 @@ async function pbiModal() {
         (a.pbi_consent === false ? `<div class="alert">Нет доступа к Power BI API: обновление данных и чтение приложений. Публикация работает.
           <div style="margin-top:8px"><button class="btn sm primary" id="bConsent">Дать доступ</button></div></div>` : "") +
         `<h4>Дополнительный доступ</h4><div class="muted" style="margin-bottom:6px">Нужен только для этих кнопок. Сначала добавьте разрешение в регистрации приложения в Entra (Power BI Service → делегированные).</div>
-        <div class="fixbtns"><button class="btn sm" data-xstage="dataflow">${(a.consent || {}).dataflow ? "✓ " : ""}Обновление потоков данных (Dataflow.ReadWrite.All)</button>
-          <button class="btn sm" data-xstage="connwrite">${(a.consent || {}).connwrite ? "✓ " : ""}Удаление облачных и личных подключений (Connection.ReadWrite.All)</button></div>`;
+        <div class="fixbtns">${[["dataflow", "Обновление потоков данных (Dataflow.ReadWrite.All)"], ["connwrite", "Удаление облачных и личных подключений (Connection.ReadWrite.All)"]].map(([k, t]) =>
+          (a.consent || {})[k] ? `<span class="st s-ok">${t} — доступ есть</span>` : `<button class="btn sm" data-xstage="${k}">Дать доступ: ${t}</button>`).join("")}</div>`;
     } else {
       body = `<p class="lead">Войдите своей учётной записью Microsoft — той же, что в Power BI. Публикация идёт от вашего имени, с вашими правами в рабочих областях.</p>` +
         (a.error ? `<div class="alert">Прошлая попытка: ${esc(a.error.error)} ${esc(a.error.description || "")}</div>` : "");
@@ -1105,6 +1106,9 @@ function modelState(m) {
   const qpos = (CONN.queue || []).indexOf(m.id);
   if (qpos >= 0) return ["s-wait", `в очереди: ${qpos + 1}`, CONN.window ? "ждёт конца окна restore Yuki-BI" : "обновления идут по одному, чтобы не грузить шлюз и YK-11"];
   const h = m.history || {}, last = h.last;
+  if (h.queue_error) return ["s-bad", "не запустилось", h.queue_error.code === "pbi_consent_required" && m.kind === "dataflow"
+    ? "Нет разрешения на обновление потоков данных: добавьте Dataflow.ReadWrite.All в Entra, затем значок «Power BI» → «Обновление потоков данных»."
+    : errText(h.queue_error)];
   if (m.kind === "model" && !m.refreshable) return ["s-wait", "не обновляется", "DirectQuery / live или нет данных для обновления"];
   if (!last) return ["s-wait", "обновлений нет", ""];
   const st = String(last.status || "").toLowerCase();
@@ -1322,8 +1326,16 @@ function fixFor(m) {
     if (cls === "s-warn") return { kind: "stale", title: "давно не обновлялась", hint: "Расписание включено, но обновления больше суток не было. Запустите вручную и проверьте расписание.", refresh: true, link: settings };
     return null;
   }
-  if (code === CRED_ERROR || /учетные данные|credential/i.test(err))
-    return { kind: "cred", title: "неверный логин / пароль подключения", hint: "Пароль учётки в подключении шлюза устарел. «Сменить пароль» — сразу во всех подключениях, потом обновить.", pwd: true, refresh: true };
+  if (/CredentialsNotSpecified|NoCredential/i.test(code + " " + err)) {
+    const srcs = m.sources.map(x => x.path).filter(Boolean);
+    return { kind: "nocred", title: "учётные данные источника не заданы", hint: `Обычно так бывает после «Взять на себя» или нового источника: Power BI не переносит сохранённые входы. Настройки модели → «Учетные данные источника данных» → у каждого источника «Изменить учетные данные» и войдите${srcs.length ? " (" + srcs.join(", ") + ")" : ""}.` + (m.sources.some(x => connById(x.connection_id).type === "OnPremisesGatewayPersonal") ? " Источники идут через личный шлюз — его компьютер должен быть включён; надёжнее привязать модель к шлюзу YK-10 («Подключения шлюза и облака»)." : ""), link: settings, refresh: true };
+  }
+  if (code === CRED_ERROR || /учетные данные|credential/i.test(err)) {
+    const onGw = m.sources.some(x => { const c = connById(x.connection_id); return c.type === "OnPremisesGateway" && ["Windows", "Basic"].includes(c.credential); });
+    return onGw
+      ? { kind: "cred", title: "неверный логин / пароль подключения", hint: "Пароль учётки в подключении шлюза устарел. «Сменить пароль» — сразу во всех подключениях, потом обновить.", pwd: true, refresh: true }
+      : { kind: "cred2", title: "неверный пароль источника (не на шлюзе YK-10)", hint: "Источник этой модели не в подключениях шлюза YK-10 (личный шлюз или облако), поэтому «Сменить пароль» его не меняет. Настройки модели → «Учетные данные источника данных» → «Изменить учетные данные».", link: settings, refresh: true };
+  }
   if (/kill state|transport-level|severe error|SINGLE_USER/i.test(err))
     return { kind: "restore", title: "попало на окно restore Yuki-BI", hint: "Обновление шло, когда база восстанавливалась, и сессию оборвали. Ничего чинить не надо — просто обновить вне окна (12:30–13:30, 18:30–19:30, 00:30–01:30, 06:30–07:30).", refresh: true };
   if (/timeout|time-out|тайм/i.test(err))
@@ -1341,7 +1353,8 @@ function fixFor(m) {
   return { kind: "other", title: "ошибка обновления", hint: "Текст ошибки — в столбце «Состояние». Подробности — в истории обновлений модели.", refresh: true, link: settings };
 }
 
-const FIX_ORDER = ["cred", "dataflow", "oauth", "restore", "timeout", "dflow", "disabled", "data", "memory", "stale", "other", "usage"];
+function connById(id) { return ((CONN.data || {}).connections || []).find(c => c.id === id) || {}; }
+const FIX_ORDER = ["cred", "cred2", "nocred", "dataflow", "oauth", "restore", "timeout", "dflow", "disabled", "data", "memory", "stale", "other", "usage"];
 const CONNS_URL = "https://app.powerbi.com/groups/me/gateways";
 
 function fixButtons(m, f) {

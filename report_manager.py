@@ -2852,6 +2852,16 @@ def act_pbi_logout(body: dict) -> dict:
 
 def act_pbi_status(body: dict) -> dict:
     AUTH.probe_pbi()
+    # Extra permissions: is a token for them given (admin consent in
+    # Entra is enough, then no extra sign-in is needed)?
+    if AUTH.status()["signed_in"]:
+        for stage in pbi.EXTRA_STAGES:
+            try:
+                AUTH.token(stage)
+                AUTH.consent[stage] = True
+            except pbi.PbiError as exc:
+                AUTH.consent[stage] = False
+                log.info("extra permission %s: %s", stage, exc.code)
     return pbi_state()
 
 
@@ -3490,6 +3500,7 @@ def _start_refresh(m: dict) -> None:
     FAB.refresh_item(_ws_of(m), m["kind"], m["id"])
     _RUNNING.add(m["id"])
     hist = dict(m.get("history") or {})
+    hist.pop("queue_error", None)
     hist["last"] = {"status": "Unknown", "start": now_iso(), "end": None,
                     "type": "ViaApi", "error": "", "error_code": "",
                     "error_path": ""}
@@ -3592,6 +3603,13 @@ def act_pbi_refresh(body: dict) -> dict:
         raise AppError("pbi_nothing")
     known = [mid for mid in ids if mid in by_id]
     AUTH.token("pbi")
+    if any(by_id[mid]["kind"] == "dataflow" for mid in known):
+        try:
+            AUTH.token("dataflow")
+        except pbi.PbiError as exc:
+            if exc.code in ("pbi_consent_required", "pbi_consent_settling"):
+                raise AppError("dataflow_consent") from None
+            raise
     added = enqueue_refresh(known)
     with _QUEUE_LOCK:
         queue = list(REFRESH_QUEUE)
@@ -3942,6 +3960,10 @@ def _fail_text(m: dict) -> tuple[str, str]:
     last = (m.get("history") or {}).get("last") or {}
     err = str(last.get("error") or "")
     code = str(last.get("error_code") or "")
+    if re.search(r"CredentialsNotSpecified|NoCredential", code + " " + err):
+        return ("учётные данные источника не заданы (часто после «Взять "
+                "на себя»)", "настройки модели → «Учетные данные источника "
+                "данных» → «Изменить» у каждого источника")
     if code == CRED_ERROR or re.search(r"учетные данные|credential", err,
                                        re.I):
         return ("неверный логин / пароль подключения",
