@@ -2833,8 +2833,10 @@ def _check_task(task: dict, item: dict) -> dict:
 
 def act_pbi_login(body: dict) -> dict:
     """Start the device code sign-in (stage "pbi": API consent)."""
-    stage = "pbi" if body.get("stage") == "pbi" else "fabric"
-    if stage == "pbi" and not AUTH.status()["signed_in"]:
+    stage = str(body.get("stage") or "fabric")
+    if stage not in ("fabric", "pbi") + pbi.EXTRA_STAGES:
+        stage = "fabric"
+    if stage != "fabric" and not AUTH.status()["signed_in"]:
         raise pbi.PbiError("pbi_not_signed_in")
     return AUTH.start_login(stage)
 
@@ -3225,16 +3227,26 @@ def _build_inventory(out: dict, conns: list, models: list,
         if str(last.get("status", "")).lower() not in ("failed", "error"):
             continue
         epath = gwlogs.path_key(last.get("error_path", ""))
+        err = str(last.get("error", "")) + " " + str(last.get("error_code", ""))
+        oauth = bool(re.search(r"OAuth|AADSTS", err))
+        if not epath and re.search(r"clusterdetails|PowerPlatformDataflows",
+                                   err):
+            # The model reads a dataflow and its sign-in to dataflows
+            # failed (403): the dataflows connection is the culprit.
+            epath = "powerplatformdataflows"
         for s in m["sources"]:
             if not s.get("connection_id"):
                 continue
+            c = by_id[s["connection_id"]]
             if epath and gwlogs.path_key(s["path"]) != epath:
                 continue
-            c = by_id[s["connection_id"]]
+            if not epath and oauth and c.get("credential") != "OAuth2":
+                continue
             c.setdefault("failing", []).append(
                 {"name": m["name"], "workspace": m["workspace"],
                  "code": last.get("error_code", ""),
-                 "error": last.get("error", ""), "exact": bool(epath)})
+                 "error": last.get("error", ""),
+                 "exact": bool(epath) or oauth})
 
     seen_paths = set()
     for c in cl:
@@ -3605,6 +3617,53 @@ def report_refresh(reg: dict, rep: dict) -> dict:
     return out
 
 
+def act_pbi_delete_connections(body: dict) -> dict:
+    """Delete connections nobody uses: {"ids": [...]}.
+
+    Only connections the last inventory marked "unused" are accepted;
+    every deletion goes to the journal. Gateway connections go through
+    the Power BI gateways API, the others through the Fabric API
+    (needs Connection.ReadWrite.All).
+    """
+    ids = [str(x).lower() for x in body.get("ids") or []]
+    if not ids:
+        raise AppError("pbi_nothing")
+    data = inventory_data() or {}
+    conns = {c["id"]: c for c in data.get("connections", [])}
+    tasks = []
+    for cid in ids:
+        c = conns.get(cid)
+        if c is None or c.get("status") != "unused":
+            raise AppError("del_not_unused", connection=(c or {}).get(
+                "name") or cid)
+        tasks.append({"kind": "delete", "connection": cid,
+                      "name": c.get("name") or "", "path": c.get("path"),
+                      "type": c.get("type")})
+    AUTH.token("pbi")
+
+    def worker(task: dict, item: dict) -> dict:
+        c = conns[task["connection"]]
+        if c["type"] == "OnPremisesGateway" and c.get("gateway_id"):
+            FAB.delete_gateway_datasource(c["gateway_id"], c["id"])
+        else:
+            FAB.delete_connection(c["id"])
+        with LOCK:
+            reg = load_registry()
+            journal(reg, "pbi_connection_deleted", name=c.get("name") or "",
+                    path=c.get("path") or "", type=c.get("type") or "",
+                    kind=c.get("kind") or "")
+            save_registry(reg)
+        with _INV_FILE_LOCK:
+            inv = inventory_data()
+            if inv:
+                inv["connections"] = [x for x in inv.get("connections", [])
+                                      if x["id"] != c["id"]]
+                write_json(INVENTORY_FILE, inv)
+        return {}
+
+    return _job_start("delete", tasks, worker)
+
+
 def act_pbi_set_model(body: dict) -> dict:
     """Which Service model shows the refresh state of a report cell.
 
@@ -3632,9 +3691,28 @@ def act_pbi_set_model(body: dict) -> dict:
     return {}
 
 
+def _resume_watches() -> None:
+    """After a restart: follow refreshes started within 4 hours."""
+    data = inventory_data() or {}
+    for m in data.get("models", []):
+        last = (m.get("history") or {}).get("last") or {}
+        if str(last.get("status", "")).lower() != "unknown":
+            continue
+        start = _utc(last.get("start") or "")
+        if start and (datetime.now(timezone.utc) - start).total_seconds()                 < 4 * 3600:
+            threading.Thread(target=_watch_refresh, args=(m,),
+                             daemon=True).start()
+
+
 def _inventory_timer() -> None:
     """Re-read the inventory now and then while signed in."""
-    time.sleep(90)
+    time.sleep(20)
+    if AUTH.status()["signed_in"]:
+        try:
+            _resume_watches()
+        except Exception:  # noqa: BLE001 - only a convenience
+            log.exception("resume refresh watches")
+    time.sleep(70)
     while True:
         minutes = int(CONFIG.get("inventory_minutes") or 30)
         try:
@@ -3658,6 +3736,7 @@ ACTIONS = {
     "pbi_refresh": act_pbi_refresh,
     "pbi_set_password": act_pbi_set_password,
     "pbi_set_model": act_pbi_set_model,
+    "pbi_delete_connections": act_pbi_delete_connections,
     "pbi_inventory": act_pbi_inventory,
     "pbi_inventory_get": act_pbi_inventory_get,
     "pbi_login": act_pbi_login,

@@ -332,6 +332,10 @@ td.cpath { font-family: Consolas, monospace; font-size: 12px; word-break: break-
 .fixrow { display: flex; gap: 12px; align-items: flex-start; padding: 8px 0; border-top: 1px solid var(--line); }
 .fixrow:first-of-type { border-top: 0; }
 .fixbtns { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+.oacard { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-top: 10px; background: var(--panel-2); }
+.oahead { font-size: 13.5px; margin-bottom: 4px; }
+.oasteps { margin: 8px 0 8px 18px; padding: 0; font-size: 13px; line-height: 1.55; }
+.oasteps a { text-decoration: underline; }
 .pwlist { max-height: 340px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; padding: 4px 10px; }
 .pwrow { display: flex; gap: 10px; align-items: flex-start; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
 .pwrow:last-child { border-bottom: 0; }
@@ -533,6 +537,7 @@ const ERR = {
   pbi_operation_timeout: "Power BI не ответил за 10 минут — проверьте результат кнопкой «Сверить».",
   bad_env: p => `Неизвестная среда ${p.env || ""}.`,
   pbi_model_linked: "Отчёт привязан для публикации — модель берётся из этой привязки («Привязать…» в ячейке).",
+  del_not_unused: p => `«${p.connection || ""}» уже не помечено как неиспользуемое — нажмите «Обновить данные» и проверьте ещё раз.`,
   pwd_incomplete: "Укажите логин, пароль и хотя бы одно подключение.",
   pwd_bad_connection: "Это подключение нельзя поменять через API (не шлюз YK-10) — обновите список подключений.",
   pwd_refresh_skipped: "Пропущено: смена пароля не прошла.",
@@ -881,7 +886,10 @@ async function pbiModal() {
     } else if (a.signed_in) {
       body = `<p class="lead">Вход выполнен: <b>${esc(a.user)}</b>. Доступ хранится зашифрованным только для вашей учётки Windows на этом компьютере.</p>` +
         (a.pbi_consent === false ? `<div class="alert">Нет доступа к Power BI API: обновление данных и чтение приложений. Публикация работает.
-          <div style="margin-top:8px"><button class="btn sm primary" id="bConsent">Дать доступ</button></div></div>` : "");
+          <div style="margin-top:8px"><button class="btn sm primary" id="bConsent">Дать доступ</button></div></div>` : "") +
+        `<h4>Дополнительный доступ</h4><div class="muted" style="margin-bottom:6px">Нужен только для этих кнопок. Сначала добавьте разрешение в регистрации приложения в Entra (Power BI Service → делегированные).</div>
+        <div class="fixbtns"><button class="btn sm" data-xstage="dataflow">${(a.consent || {}).dataflow ? "✓ " : ""}Обновление потоков данных (Dataflow.ReadWrite.All)</button>
+          <button class="btn sm" data-xstage="connwrite">${(a.consent || {}).connwrite ? "✓ " : ""}Удаление облачных и личных подключений (Connection.ReadWrite.All)</button></div>`;
     } else {
       body = `<p class="lead">Войдите своей учётной записью Microsoft — той же, что в Power BI. Публикация идёт от вашего имени, с вашими правами в рабочих областях.</p>` +
         (a.error ? `<div class="alert">Прошлая попытка: ${esc(a.error.error)} ${esc(a.error.description || "")}</div>` : "");
@@ -899,6 +907,9 @@ async function pbiModal() {
     if ($("#bIn")) $("#bIn").onclick = async () => {
       try { await api("pbi_login", {}); draw(); } catch (e) { toast(errText(e), true); }
     };
+    document.querySelectorAll("[data-xstage]").forEach(x => x.onclick = async () => {
+      try { await api("pbi_login", { stage: x.dataset.xstage }); pendingSeen = true; draw(); } catch (e) { toast(errText(e), true); }
+    });
     if ($("#bConsent")) $("#bConsent").onclick = async () => {
       try { await api("pbi_login", { stage: "pbi" }); pendingSeen = true; draw(); } catch (e) { toast(errText(e), true); }
     };
@@ -1060,7 +1071,7 @@ const CONN_ST = {
   unused: ["s-bad", "не используется"],
   unknown: ["s-wait", "неизвестно — модели не прочитаны"],
 };
-let CONN = { tab: "conns", q: "", onlyBad: false, data: null, state: null, timer: null };
+let CONN = { tab: "conns", q: "", onlyBad: false, kind: "", data: null, state: null, timer: null };
 
 function connChip() {
   const b = S.inventory || {};
@@ -1136,7 +1147,10 @@ function connTab(d) {
       <td><span class="st ${cls}">${txt}</span>
         ${c.used_by.length ? `<div class="cused">${usedList(c.used_by)}</div>` : ""}
         ${c.maybe_used_by.length ? `<div class="muted">тот же адрес, что у других подключений; одна из этих моделей:</div><div class="cused">${usedList(c.maybe_used_by)}</div>` : ""}
-        ${(c.failing || []).filter(f => f.exact).length ? `<div class="cfail">⚠ ошибка обновления через это подключение: ${esc([...new Set(c.failing.filter(f => f.exact).map(f => f.code === "DM_GWPipeline_Gateway_InvalidConnectionCredentials" ? "неверный логин / пароль" : "ошибка чтения"))].join(", "))} — ${c.failing.filter(f => f.exact).length} ${plural(c.failing.filter(f => f.exact).length, "модель", "модели", "моделей")}: ${esc(c.failing.filter(f => f.exact).map(f => f.name).join(", "))}</div>` : ""}
+        ${(c.failing || []).filter(f => f.exact).length ? `<div class="cfail">⚠ ошибка обновления через это подключение: ${esc([...new Set(c.failing.filter(f => f.exact).map(f => f.code === "DM_GWPipeline_Gateway_InvalidConnectionCredentials" ? "неверный логин / пароль" : /OAuth|AADSTS|clusterdetails|403/.test(f.code + " " + f.error) ? "истёк вход OAuth" : "ошибка чтения"))].join(", "))} — ${c.failing.filter(f => f.exact).length} ${plural(c.failing.filter(f => f.exact).length, "модель", "модели", "моделей")}: ${esc(c.failing.filter(f => f.exact).map(f => f.name).join(", "))}</div>` : ""}
+        ${c.credential === "OAuth2" && (c.failing || []).some(f => f.exact) ? `<div class="fixbtns"><a class="btn sm primary" href="${CONNS_URL}" target="_blank" rel="noopener">${ICON.open}Войти заново</a></div>
+          <div class="muted">Управление подключениями → «${esc(c.name || c.path)}» → «Изменить» → «Войти». Через API вход OAuth не обновить.</div>` : ""}
+        ${c.status === "unused" ? `<div class="fixbtns"><button class="btn sm danger" data-cndel="${esc(c.id)}">Удалить…</button></div>` : ""}
         ${c.status === "unused" && (c.same_path_used || []).length ? `<div class="muted">тот же сервер / файл используется через: ${esc(c.same_path_used.join(", "))}</div>` : ""}
         ${c.status === "log" ? `<div class="muted">в ваших рабочих областях не используется, но шлюз обращался к этому источнику ${shortDT(lg.last)}${hiddenN ? ` — моделей вне ваших рабочих областей: ${hiddenN}` : ""}${logNames.length ? `; ${esc(logNames.join(", "))}` : ""}</div>` : ""}</td>
       <td class="num">${lg ? shortDT(lg.last) : c.type === "OnPremisesGateway" ? "не было" : `<span class='muted'>${c.type === "OnPremisesGatewayPersonal" ? "личный шлюз" : "не через шлюз"}</span>`}</td></tr>`;
@@ -1145,6 +1159,7 @@ function connTab(d) {
   const extra = (d.log_sources || []).filter(s => connMatch(s.path, s.kind));
   return `<div class="nt-actions" style="margin:0 0 10px">
       <input type="search" id="cnQ" placeholder="Поиск: имя, сервер, файл, модель" value="${esc(CONN.q)}" style="flex:1;min-width:200px">
+      ${CONN.q ? `<button class="btn sm" id="cnReset">✕ показать все</button>` : ""}
       <label class="check"><input type="checkbox" id="cnBad" ${CONN.onlyBad ? "checked" : ""}> только неиспользуемые и с ошибкой (${unused})</label></div>
     ${d.connections.length ? `<table class="nt"><tr><th>Подключение</th><th>Сервер / файл</th><th>Кто использует</th><th>Шлюз обращался</th></tr>${rows || `<tr><td colspan="4" class="muted">ничего не найдено</td></tr>`}</table>`
       : `<div class="alert">${d.signed_in ? "Список подключений не получен — см. ошибки выше." : "Список подключений появится после входа в Power BI (значок «Power BI» вверху). Пока — только журналы шлюза."}</div>`}
@@ -1155,7 +1170,8 @@ function connTab(d) {
 }
 
 function modelsTab(d) {
-  const ms = d.models.filter(m => connMatch(m.name, m.workspace, m.report, ...m.sources.map(s => s.path))).map(m => {
+  const ms = d.models.filter(m => connMatch(m.name, m.workspace, m.report, ...m.sources.map(s => s.path))
+    && (!CONN.kind || (fixFor(m) || {}).kind === CONN.kind)).map(m => {
     const [cls, txt, det] = modelState(m);
     return { m, cls, txt, det, bad: cls === "s-bad" || cls === "s-warn" };
   }).filter(x => !CONN.onlyBad || x.bad);
@@ -1176,6 +1192,7 @@ function modelsTab(d) {
     + (d.hidden_models || []).filter(h => h.refresh && h.refresh.last_failed).length;
   return `<div class="nt-actions" style="margin:0 0 10px">
       <input type="search" id="cnQ" placeholder="Поиск: модель, рабочая область, источник" value="${esc(CONN.q)}" style="flex:1;min-width:200px">
+      ${CONN.q || CONN.kind ? `<button class="btn sm" id="cnReset">✕ показать все</button>` : ""}
       <label class="check"><input type="checkbox" id="cnBad" ${CONN.onlyBad ? "checked" : ""}> только проблемные (${nbad})</label></div>
     ${d.models.length ? `<table class="nt"><tr><th>Модель</th><th>Состояние</th><th>Последнее обновление</th><th>Что сделать</th><th>Расписание</th><th>Источники</th></tr>${rows || `<tr><td colspan="6" class="muted">ничего не найдено</td></tr>`}</table>`
       : `<div class="alert">${d.signed_in ? "Модели не получены — см. ошибки выше." : "Список моделей появится после входа в Power BI. Ниже — что видно по журналу шлюза."}</div>`}
@@ -1217,9 +1234,12 @@ function drawConns() {
         Модели в рабочих областях, где у вас нет роли, программе не видны, но их обновления через шлюз видны в журнале — поэтому такие подключения помечены «только по журналу шлюза», а не «не используется».
         Облачные подключения (не через шлюз) журнал не видит: для них решение только по списку моделей.</div></details>` : ""}`;
   }
-  document.querySelectorAll("[data-cntab]").forEach(b => b.onclick = () => { CONN.tab = b.dataset.cntab; CONN.onlyBad = false; drawConns(); });
+  document.querySelectorAll("[data-cntab]").forEach(b => b.onclick = () => { CONN.tab = b.dataset.cntab; CONN.onlyBad = false; CONN.kind = ""; drawConns(); });
   document.querySelectorAll("[data-cnref]").forEach(b => b.onclick = () => { b.disabled = true; refreshModels([b.dataset.cnref]); });
   document.querySelectorAll("[data-cnrefall]").forEach(b => b.onclick = () => { b.disabled = true; refreshModels(b.dataset.cnrefall.split(",")); });
+  if ($("#cnReset")) $("#cnReset").onclick = () => { CONN.q = ""; CONN.kind = ""; CONN.onlyBad = false; drawConns(); };
+  document.querySelectorAll("[data-cnshow]").forEach(b => b.onclick = () => { CONN.tab = "models"; CONN.kind = b.dataset.cnshow; CONN.q = ""; drawConns(); });
+  document.querySelectorAll("[data-cndel]").forEach(b => b.onclick = () => { clearTimeout(CONN.timer); delModal(b.dataset.cndel === "1" ? null : new Set([b.dataset.cndel])); });
   document.querySelectorAll("[data-cnpwd]").forEach(b => b.onclick = () => { clearTimeout(CONN.timer); pwdModal(); });
   const q = $("#cnQ");
   if (q) q.oninput = () => { CONN.q = q.value; const pos = q.selectionStart; drawConns(); const q2 = $("#cnQ"); q2.focus(); q2.setSelectionRange(pos, pos); };
@@ -1262,6 +1282,8 @@ function fixFor(m) {
   const st = String(last.status || "").toLowerCase();
   const err = last.error || "", code = last.error_code || "";
   const settings = modelUrl(m);
+  if (/usage metrics/i.test(m.name) && (st === "disabled" || ["failed", "error"].includes(st)))
+    return { kind: "usage", title: "служебная модель «Метрики использования»", hint: "Её Power BI создаёт сам, когда кто-то открывает «Метрики использования». Чинить не нужно: удалите её в рабочей области — при следующем открытии метрик она создастся заново, уже рабочая.", link: settings };
   if (st === "disabled") return { kind: "disabled", title: "обновление отключено", hint: "Service отключил обновление по расписанию после нескольких ошибок подряд. Исправьте причину, затем включите расписание в настройках модели.", link: settings };
   if (!["failed", "error", "cancelled"].includes(st)) {
     const [cls] = modelState(m);
@@ -1275,9 +1297,11 @@ function fixFor(m) {
   if (/timeout|time-out|тайм/i.test(err))
     return { kind: "timeout", title: "истекло время запроса", hint: "SQL не уложился во время ожидания. Обновите ещё раз; если повторяется — запрос надо ускорять (материализовать таблицу) или увеличить CommandTimeout в источнике.", refresh: true };
   if (/OAuth|AADSTS50173|AADSTS700082|token/i.test(code + " " + err))
-    return { kind: "oauth", title: "истёк вход владельца модели", hint: "Вход OAuth (SharePoint, Excel Online и т. п.) отозван — откройте настройки модели → «Учётные данные источника данных» → «Изменить» и войдите заново.", link: settings };
+    return { kind: "oauth", title: "истёк вход OAuth", hint: "Вход OAuth (SharePoint, Excel Online, Google) отозван — обычно после смены пароля учётки. Через API его не обновить: Power BI принимает только живой вход в браузере. Настройки модели → «Учётные данные источника данных» → «Изменить» → «Войти». Если источник в общем облачном подключении — войдите один раз в «Управление подключениями».", link: settings, conns: true };
   if (/clusterdetails|PowerPlatformDataflows|dataflow/i.test(err))
-    return { kind: "dataflow", title: "нет доступа к потоку данных", hint: "Модель читает поток данных, а у её владельца нет к нему доступа (403). В настройках модели заново войдите в источник «Power BI dataflows» или передайте модель владельцу потока.", link: settings, refresh: true };
+    return { kind: "dataflow", title: "истёк вход OAuth к потокам данных", hint: "Модель читает поток данных через подключение «Power BI dataflows» (у вас — «Flow» / «Cloud_flow»), а его вход OAuth отозван: у учётки сменили пароль. Управление подключениями → это подключение → «Изменить» → «Войти» (один раз — для всех моделей), затем «Обновить».", link: settings, conns: true, refresh: true };
+  if (m.kind === "dataflow" && !err)
+    return { kind: "dflow", title: "поток данных не обновился", hint: "Текст ошибки Service по API не отдаёт — он в «Журнале обновлений» потока (ссылка «Настройки»). Частые причины те же: пароль подключения или вход OAuth. После исправления — «Обновить» (для потоков нужно разрешение Dataflow.ReadWrite.All).", link: settings, refresh: true };
   if (/duplicate value|повторяющ/i.test(err))
     return { kind: "data", title: "дубли в данных", hint: "В столбце на стороне «один» связи появились повторы. Это данные (1С / SQL), не подключение: найдите повтор и уберите его или поправьте ключ связи.", link: settings };
   if (/memory|Resource Governing/i.test(err))
@@ -1285,7 +1309,8 @@ function fixFor(m) {
   return { kind: "other", title: "ошибка обновления", hint: "Текст ошибки — в столбце «Состояние». Подробности — в истории обновлений модели.", refresh: true, link: settings };
 }
 
-const FIX_ORDER = ["cred", "restore", "timeout", "dataflow", "oauth", "disabled", "data", "memory", "stale", "other"];
+const FIX_ORDER = ["cred", "dataflow", "oauth", "restore", "timeout", "dflow", "disabled", "data", "memory", "stale", "other", "usage"];
+const CONNS_URL = "https://app.powerbi.com/groups/me/gateways";
 
 function fixButtons(m, f) {
   if (!f) return "";
@@ -1293,23 +1318,144 @@ function fixButtons(m, f) {
   return `<div class="fixbtns">
     ${f.pwd ? `<button class="btn sm primary" data-cnpwd="1">Сменить пароль…</button>` : ""}
     ${f.refresh && m.refreshable !== false ? `<button class="btn sm" data-cnref="${esc(m.id)}" ${busy ? "disabled" : ""}>${busy ? "обновляется…" : "Обновить"}</button>` : ""}
-    ${f.link ? `<a class="btn sm" href="${esc(f.link)}" target="_blank" rel="noopener">${ICON.open}Настройки</a>` : ""}</div>`;
+    ${f.link ? `<a class="btn sm" href="${esc(f.link)}" target="_blank" rel="noopener">${ICON.open}Настройки</a>` : ""}
+    ${f.conns ? `<a class="btn sm" href="${CONNS_URL}" target="_blank" rel="noopener">${ICON.open}Подключения</a>` : ""}</div>`;
+}
+
+
+/* OAuth sign-ins that expired: one card per place where to sign in again -
+   a shared connection (once for all its models) or a model's own
+   credentials - with the exact steps. */
+function oauthTargets(d) {
+  const oauthModels = d.models.filter(m => { const f = fixFor(m); return f && (f.kind === "oauth" || f.kind === "dataflow"); });
+  const byName = new Map(oauthModels.map(m => [m.workspace + "|" + m.name, m]));
+  const covered = new Set();
+  const cards = [];
+  d.connections.filter(c => c.credential === "OAuth2" && (c.failing || []).some(f => f.exact)).forEach(c => {
+    const models = c.failing.filter(f => f.exact).map(f => byName.get(f.workspace + "|" + f.name)).filter(Boolean);
+    models.forEach(m => covered.add(m.id));
+    cards.push({ conn: c, models });
+  });
+  oauthModels.filter(m => !covered.has(m.id)).forEach(m => cards.push({ model: m, models: [m] }));
+  return cards;
+}
+
+function oauthCard(card) {
+  const ids = card.models.filter(m => m.refreshable !== false).map(m => m.id);
+  const list = card.models.map(m => `«${esc(m.name)}» <span class="muted">(${esc(m.workspace)})</span>`).join(", ");
+  const refresh = ids.length ? `<button class="btn sm" data-cnrefall="${esc(ids.join(","))}">Обновить ${ids.length > 1 ? ids.length + " модели" : "модель"}</button>` : "";
+  if (card.conn) {
+    const c = card.conn;
+    const where = c.type === "OnPremisesGateway" ? `шлюз${c.gateway ? " «" + esc(c.gateway) + "»" : ""}` : c.type === "ShareableCloud" ? "облачное подключение" : "личное облачное подключение";
+    const what = c.kind === "PowerPlatformDataflows" ? "потоки данных Power BI" : esc(c.kind);
+    return `<div class="oacard"><div class="oahead">Подключение <b>«${esc(c.name || c.path)}»</b> <span class="muted">— ${what}, ${where}</span></div>
+      <div class="muted">Перестали обновляться: ${list}. Войти нужно <b>один раз</b> — для всех этих моделей сразу.</div>
+      <ol class="oasteps">
+        <li>Откройте <a href="${CONNS_URL}" target="_blank" rel="noopener">«Управление подключениями и шлюзами»</a> → вкладка «Подключения».</li>
+        <li>В поиске введите <b>${esc(c.name || c.path)}</b>${c.name ? "" : ` (у подключения нет имени — ищите по адресу)`}.</li>
+        <li>Справа от строки «⋯» → <b>«Параметры»</b>.</li>
+        <li>Способ проверки подлинности OAuth 2.0 → <b>«Изменить учетные данные»</b> → войдите учёткой, у которой есть доступ к ${c.kind === "PowerPlatformDataflows" ? "потокам данных" : "источнику"} (обычно той же, что подключение создавала) → <b>«Сохранить»</b>.</li>
+        <li>Вернитесь сюда и нажмите <b>«Обновить»</b>.</li>
+      </ol>
+      <div class="fixbtns"><a class="btn sm primary" href="${CONNS_URL}" target="_blank" rel="noopener">${ICON.open}Управление подключениями</a>${refresh}</div></div>`;
+  }
+  const m = card.model, last = (m.history || {}).last || {};
+  const src = last.error_path || (m.sources.find(x => /sharepoint|onedrive|excel|web|google/i.test(x.type + " " + x.path)) || m.sources[0] || {}).path || "";
+  const usage = /usage metrics/i.test(m.name);
+  return `<div class="oacard"><div class="oahead">Модель <b>«${esc(m.name)}»</b> <span class="muted">— рабочая область «${esc(m.workspace)}»${m.owner ? ", владелец " + esc(m.owner) : ""}</span></div>
+    <div class="muted">Вход хранится в самой модели${src ? `, источник: <span class="cpath">${esc(src)}</span>` : ""}.</div>
+    <ol class="oasteps">
+      <li>Откройте <a href="${esc(modelUrl(m))}" target="_blank" rel="noopener">настройки модели</a>.</li>
+      ${m.owner && m.owner.toLowerCase() !== String((CONN.data || {}).user || "").toLowerCase() ? `<li>Владелец модели — <b>${esc(m.owner)}</b>, не вы: либо он входит сам, либо вверху настроек нажмите <b>«Взять на себя»</b> (менять вход может только владелец; расписание и учётные данные станут вашими).</li>` : ""}
+      <li>Раздел <b>«Учетные данные источника данных»</b> → у строки ${src ? `<b>${esc(src.length > 60 ? src.slice(0, 60) + "…" : src)}</b>` : "с пометкой об ошибке"} → <b>«Изменить учетные данные»</b>.</li>
+      <li>Способ проверки подлинности <b>OAuth2</b> → <b>«Войти»</b> → войдите учёткой с доступом к источнику.</li>
+      <li>Вернитесь сюда и нажмите <b>«Обновить»</b>.</li>
+    </ol>
+    <div class="fixbtns"><a class="btn sm primary" href="${esc(modelUrl(m))}" target="_blank" rel="noopener">${ICON.open}Настройки модели</a>${refresh}</div></div>`;
+}
+
+
+function delModal(preselect) {
+  const d = CONN.data;
+  if (!d) return;
+  const list = d.connections.filter(c => c.status === "unused");
+  if (!list.length) return toast("Неиспользуемых подключений нет");
+  const pre = preselect || new Set(list.map(c => c.id));
+  const typeText = t => ({ OnPremisesGateway: "шлюз YK-10", OnPremisesGatewayPersonal: "личный шлюз", PersonalCloud: "личное облачное", ShareableCloud: "облачное" }[t] || t);
+  openModal(`<h3>Удалить неиспользуемые подключения</h3>
+    <p class="lead">Ни одна модель или поток данных в ваших рабочих областях на них не ссылается, и шлюз за 45 дней к их источникам не обращался.
+      Удаление <b>не отменить</b> — каждое записывается в журнал программы (имя и адрес), чтобы при необходимости создать заново.</p>
+    <h4>Подключения (${list.length}) <button class="link" id="dlAll">все</button> · <button class="link" id="dlNone">снять</button></h4>
+    <div class="pwlist">${list.map(c => `<label class="pwrow"><input type="checkbox" data-dl="${esc(c.id)}" ${pre.has(c.id) ? "checked" : ""}>
+      <span class="grow"><b>${esc(c.name || "(без имени)")}</b> <span class="muted">${esc(typeText(c.type))} · ${esc(c.kind)}${c.credential ? " · " + esc(c.credential) : ""}</span>
+      <br><span class="cpath">${esc(c.path)}</span>
+      ${(c.same_path_used || []).length ? `<br><span class="muted">тот же адрес уже есть в: ${esc(c.same_path_used.join(", "))}</span>` : ""}
+      <br><span class="muted">шлюз обращался: ${c.log ? shortDT(c.log.last) : c.type === "OnPremisesGateway" ? "не было за весь журнал" : "— (не через шлюз YK-10)"}</span></span></label>`).join("")}</div>
+    <div class="muted" style="margin-top:8px">Подключения шлюза YK-10 удаляются сразу. Для остальных нужно разрешение <b>Connection.ReadWrite.All</b> (Power BI Service, делегированное) —
+      если его нет, программа скажет и предложит дать доступ.</div>
+    <div class="foot"><button class="btn" id="dlNo">Отмена</button><button class="btn danger" id="dlGo">Удалить</button></div>`, true);
+  const boxes = () => [...document.querySelectorAll("[data-dl]")];
+  $("#dlAll").onclick = () => boxes().forEach(b => b.checked = true);
+  $("#dlNone").onclick = () => boxes().forEach(b => b.checked = false);
+  $("#dlNo").onclick = () => connModal();
+  $("#dlGo").onclick = async () => {
+    const ids = boxes().filter(b => b.checked).map(b => b.dataset.dl);
+    if (!ids.length) return toast("Отметьте подключения", true);
+    if (!await confirmBox("Удалить подключения?", `Будет удалено <b>${ids.length}</b> ${plural(ids.length, "подключение", "подключения", "подключений")}. Это не отменить.`, "Удалить")) return delModal(new Set(ids));
+    let job;
+    try { job = (await api("pbi_delete_connections", { ids })).job; } catch (e) { return toast(errText(e), true); }
+    delProgress(job);
+  };
+}
+
+async function delProgress(id) {
+  const tick = async () => {
+    let job;
+    try { job = await api("pbi_job", { job: id }); } catch (e) { return toast(errText(e), true); }
+    const consent = job.items.some(it => it.error && /consent/.test(it.error.code));
+    const rows = job.items.map(it => `<div class="jobrow"><div class="st">${it.ok === null ? "…" : it.ok ? "✓" : "✗"}</div>
+      <div style="flex:1"><b>${esc(it.name || "(без имени)")}</b> <span class="cpath">${esc(it.path || "")}</span>
+      ${it.ok === false ? `<br><span style="color:var(--bad)">${esc(errText(it.error))}</span>` : it.ok ? ` <span class="muted">удалено</span>` : ""}</div></div>`).join("");
+    const done = job.status !== "running";
+    openModal(`<h3>Удаление подключений</h3><p class="lead">${done ? "Готово." : "Идёт…"} ${job.items.length}/${job.total}</p>${rows}
+      ${done && consent ? `<div class="alert" style="margin-top:10px">Часть подключений удаляется только через Fabric API: добавьте в Entra разрешение
+        <b>Connection.ReadWrite.All</b> (Power BI Service → делегированные), затем «Дать доступ» и повторите.
+        <div style="margin-top:8px"><button class="btn sm primary" id="dlConsent">Дать доступ</button></div></div>` : ""}
+      <div class="foot"><button class="btn" id="dpNo">К подключениям</button></div>`, true);
+    $("#dpNo").onclick = () => connModal();
+    if ($("#dlConsent")) $("#dlConsent").onclick = async () => {
+      try { await api("pbi_login", { stage: "connwrite" }); pbiModal(); } catch (e) { toast(errText(e), true); }
+    };
+    if (!done) setTimeout(tick, 1200);
+  };
+  await tick();
 }
 
 /* Summary at the top of the window: groups of problems with one button each. */
 function fixPanel(d) {
   const groups = {};
   d.models.forEach(m => { const f = fixFor(m); if (f) (groups[f.kind] = groups[f.kind] || { f, items: [] }).items.push(m); });
-  const kinds = FIX_ORDER.filter(k => groups[k]);
-  if (!kinds.length) return d.models.length ? `<div class="result ok">Все модели обновляются без ошибок.</div>` : "";
-  return `<div class="fixpanel"><h4 style="margin-top:0">Что исправить</h4>${kinds.map(k => {
+  const kinds = FIX_ORDER.filter(k => groups[k] && k !== "oauth" && k !== "dataflow");
+  const cards = oauthTargets(d);
+  if (!kinds.length && !cards.length && !d.connections.some(c => c.status === "unused")) return d.models.length ? `<div class="result ok">Все модели обновляются без ошибок.</div>` : "";
+  const oauth = cards.length ? `<div class="fixrow oarow"><div class="grow"><b>истёк вход OAuth</b> — ${cards.length} ${plural(cards.length, "место", "места", "мест")}, где войти заново
+      <div class="muted">Через API вход OAuth не обновить — только вручную в браузере. По каждому месту — что именно нажать:</div>
+      ${cards.map(oauthCard).join("")}</div></div>` : "";
+  const unused = d.connections.filter(c => c.status === "unused");
+  const del = unused.length ? `<div class="fixrow"><div class="grow"><b>лишние подключения</b> — ${unused.length}
+      <div class="muted">${esc(unused.slice(0, 8).map(c => c.name || c.path).join(", "))}${unused.length > 8 ? "…" : ""}</div>
+      <div class="muted" style="margin-top:2px">Никто их не использует — можно удалить, чтобы список не путал.</div></div>
+      <div class="fixbtns"><button class="btn sm danger" data-cndel="1">Удалить…</button></div></div>` : "";
+  return `<div class="fixpanel"><h4 style="margin-top:0">Что исправить</h4>${oauth}${kinds.map(k => {
     const g = groups[k], ids = g.items.filter(m => m.refreshable !== false).map(m => m.id);
     return `<div class="fixrow"><div class="grow"><b>${esc(g.f.title)}</b> — ${g.items.length} ${plural(g.items.length, "модель", "модели", "моделей")}
         <div class="muted">${esc(g.items.slice(0, 8).map(m => m.name + (m.workspace ? ` (${m.workspace})` : "")).join(", "))}${g.items.length > 8 ? "…" : ""}</div>
         <div class="muted" style="margin-top:2px">${esc(g.f.hint)}</div></div>
       <div class="fixbtns">
         ${g.f.pwd ? `<button class="btn sm primary" data-cnpwd="1">Сменить пароль…</button>` : ""}
+        ${g.f.conns ? `<a class="btn sm" href="${CONNS_URL}" target="_blank" rel="noopener">${ICON.open}Управление подключениями</a>` : ""}
         ${g.f.refresh && ids.length ? `<button class="btn sm" data-cnrefall="${esc(ids.join(","))}">Обновить ${ids.length > 1 ? "все " + ids.length : ""}</button>` : ""}
+        <button class="btn sm" data-cnshow="${esc(g.f.kind)}">Показать</button>
       </div></div>`;
   }).join("")}</div>`;
 }
@@ -2070,7 +2216,8 @@ const J = {
   config_saved: d => `Сохранены настройки (${esc((d.envs || []).join(", "))})`,
   pbi_published: d => `Опубликована в Power BI <b>v${esc(d.version)}</b> → «${esc(d.workspace)}»${d.created ? " (создан новый отчёт)" : ""}${d.refresh === "requested" ? "; запущено обновление данных" : ""}`,
   pbi_linked: d => d.new ? `Power BI: при публикации будет создан новый отчёт в «${esc(d.workspace)}»` : `Привязан к отчёту в Power BI «${esc(d.workspace)}»`,
-  pbi_unlinked: () => "Отвязан от Power BI Service"
+  pbi_unlinked: () => "Отвязан от Power BI Service",
+  pbi_connection_deleted: d => `Удалено подключение Power BI «${esc(d.name || "без имени")}» — ${esc(d.kind || "")} ${esc(d.path || "")}`
 };
 function repName(id) { return (S.reports.find(r => r.id === id) || {}).name || id || ""; }
 function renderJournal() {
@@ -2548,9 +2695,9 @@ document.addEventListener("click", async ev => {
     if (act === "settings") return settingsModal();
     if (act === "compare") return compareModal(false);
     if (act === "nightly") return nightlyModal();
-    if (act === "conns") return connModal();
+    if (act === "conns") { CONN.q = ""; CONN.kind = ""; CONN.onlyBad = false; return connModal(); }
     if (act === "pickmodel") return pickModelModal(r, e);
-    if (act === "refdot") { CONN.tab = "models"; CONN.q = v || ""; CONN.onlyBad = false; return connModal(); }
+    if (act === "refdot") { CONN.tab = "models"; CONN.q = v || ""; CONN.kind = ""; CONN.onlyBad = false; return connModal(); }
     if (act === "pbimenu") return k ? jobModal(k, null) : pbiModal();
     if (act === "pbilink") return linkModal(r, e);
     if (act === "pbipub") return publishModal(e, r);

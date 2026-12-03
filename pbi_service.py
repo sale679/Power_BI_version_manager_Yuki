@@ -47,12 +47,17 @@ APPS_SCOPES = "https://analysis.windows.net/powerbi/api/App.Read.All"
 # works without it.
 DATAFLOW_SCOPES = ("https://analysis.windows.net/powerbi/api/"
                    "Dataflow.ReadWrite.All")
+# Deleting connections that are not gateway data sources (Fabric API):
+# asked separately (stage "connwrite").
+CONNWRITE_SCOPES = "https://api.fabric.microsoft.com/Connection.ReadWrite.All"
 # Power BI API scopes asked in the second sign-in step (one consent).
 PBI_CONSENT = (PBI_SCOPES, APPS_SCOPES)
 # Seconds after a consent during which "no consent" is a delay, not a no.
 CONSENT_SETTLE = 120
 SCOPES = {"fabric": FABRIC_SCOPES, "pbi": PBI_SCOPES, "apps": APPS_SCOPES,
-          "dataflow": DATAFLOW_SCOPES}
+          "dataflow": DATAFLOW_SCOPES, "connwrite": CONNWRITE_SCOPES}
+# Extra consents asked one by one, each for its own feature.
+EXTRA_STAGES = ("dataflow", "connwrite")
 BASE_SCOPES = "openid profile offline_access"
 GUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
@@ -283,7 +288,7 @@ class Auth:
         if not self.configured:
             raise PbiError("pbi_not_configured")
         scopes = (FABRIC_SCOPES if stage == "fabric"
-                  else DATAFLOW_SCOPES if stage == "dataflow"
+                  else SCOPES[stage] if stage in EXTRA_STAGES
                   else " ".join(PBI_CONSENT))
         url = f"{LOGIN}/{self.tenant}/oauth2/v2.0/devicecode"
         status, _, data = _request("POST", url, form={
@@ -336,12 +341,12 @@ class Auth:
                     self._stored_client = self.client_id
                     self.pending = None
                     self._save()
-                    if stage == "dataflow":
-                        self.consent["dataflow"] = True
+                    if stage in EXTRA_STAGES:
+                        self.consent[stage] = True
                         self.consent_at = time.time()
                         self.pending = None
                         self._save()
-                        log.info("dataflow refresh consent given")
+                        log.info("%s consent given", stage)
                         return
                     if stage == "pbi":
                         self.consent = {"pbi": True, "apps": True}
@@ -555,7 +560,7 @@ class Fabric:
 
     def _call(self, method: str, path: str, body: Any = None,
               audience: str = "fabric") -> tuple[int, dict, Any]:
-        base = FABRIC if audience == "fabric" else PBI_REST
+        base = FABRIC if audience in ("fabric", "connwrite") else PBI_REST
         return _request(method, base + path, self.auth.token(audience),
                         body=body)
 
@@ -769,6 +774,16 @@ class Fabric:
                        "encryptedConnection": encrypted_connection,
                        "encryptionAlgorithm": "RSA-OAEP",
                        "privacyLevel": privacy}}, audience="pbi")
+
+    def delete_gateway_datasource(self, gateway: str, datasource: str) -> None:
+        """Delete a connection of an on-premises gateway (Power BI API)."""
+        self._call("DELETE", f"/gateways/{gateway}/datasources/{datasource}",
+                   audience="pbi")
+
+    def delete_connection(self, connection: str) -> None:
+        """Delete a connection of another kind (Fabric API)."""
+        self._call("DELETE", f"/connections/{connection}",
+                   audience="connwrite")
 
     def refresh_item(self, ws: dict, kind: str, item: str) -> None:
         """Start a refresh of a dataset or a dataflow."""
