@@ -724,7 +724,7 @@ class StateSpeedTest(unittest.TestCase):
 
         def slow():
             calls.append(1)
-            time.sleep(0.3)
+            time.sleep(1.0)
             return {"n": len(calls)}
         rm.build_state = slow
         rm._STATE_LAST.update(started=0.0, state=None)

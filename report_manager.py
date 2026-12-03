@@ -505,16 +505,23 @@ def cached_project_info(root: Path) -> tuple[str, float, Optional[str]]:
     if not str(root).startswith("\\\\"):
         return (*project_hash(root), read_server(root))
     hit = _HASH_CACHE.get(str(root).lower())
-    if hit and time.time() - hit[0] < NETWORK_HASH_TTL:
+    # With the background refresher running a somewhat older hash is
+    # served as is - it is being re-read; actions clear the cache anyway.
+    ttl = NETWORK_HASH_TTL * (10 if _REFRESHER_ON[0] else 1)
+    if hit and time.time() - hit[0] < ttl:
         return hit[1]
     result = (*project_hash(root), read_server(root))
     _HASH_CACHE[str(root).lower()] = (time.time(), result)
     return result
 
 
+_REFRESHER_ON = [False]
+
+
 def _hash_refresher() -> None:
     """Keep the hashes of the report copies fresh in the background, so
     the page never waits for the network walk (~5000 folders on YK-10)."""
+    _REFRESHER_ON[0] = True
     while True:
         time.sleep(NETWORK_HASH_TTL / 2)
         try:
@@ -4899,7 +4906,7 @@ def _warm_up() -> None:
     except Exception:  # noqa: BLE001 - statuses still work, retried
         log.exception("hash migration failed")
     try:
-        build_state()
+        shared_state()  # page requests meanwhile wait for this one
     except Exception:  # noqa: BLE001 - the page will show the error
         log.exception("warm-up failed")
 
