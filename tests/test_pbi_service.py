@@ -361,5 +361,18 @@ class AppTargetsTest(unittest.TestCase):
         self.assertIsNone(self._app("2026-11-29T00:00:00Z", (), "x"))
 
 
+class HistoryDurationTest(unittest.TestCase):
+    def test_ok_secs(self):
+        rows = [{"status": "Unknown", "startTime": "2026-12-03T21:00:00Z"},
+                {"status": "Completed", "startTime": "2026-12-03T20:21:02.457Z",
+                 "endTime": "2026-12-03T20:58:37.17Z"},
+                {"status": "Failed", "startTime": "x", "endTime": "y"},
+                {"status": "Completed", "startTime": "2026-12-02T03:00:00Z",
+                 "endTime": "2026-12-02T03:20:00Z"}]
+        h = pbi._history(rows, "")
+        self.assertEqual(h["ok_secs"], [2254, 1200])
+        self.assertEqual(h["last_ok"], "2026-12-03T20:58:37.17Z")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -477,6 +477,23 @@ def migrate_hashes(reg: dict) -> bool:
 
 NETWORK_HASH_TTL = 60
 _HASH_CACHE: dict = {}
+# Bumped by every clear: a refresh that started before it must not put
+# back what it read.
+_HASH_GEN = [0]
+
+
+def clear_hash_cache() -> None:
+    """Forget folder hashes (an action may have changed the folders)."""
+    _HASH_GEN[0] += 1
+    _HASH_CACHE.clear()
+
+
+def _read_project_info(root: Path) -> None:
+    """Hash a network folder into the cache (unless cleared meanwhile)."""
+    gen = _HASH_GEN[0]
+    result = (*project_hash(root), read_server(root))
+    if gen == _HASH_GEN[0]:
+        _HASH_CACHE[str(root).lower()] = (time.time(), result)
 
 
 def cached_project_info(root: Path) -> tuple[str, float, Optional[str]]:
@@ -493,6 +510,30 @@ def cached_project_info(root: Path) -> tuple[str, float, Optional[str]]:
     result = (*project_hash(root), read_server(root))
     _HASH_CACHE[str(root).lower()] = (time.time(), result)
     return result
+
+
+def _hash_refresher() -> None:
+    """Keep the hashes of the report copies fresh in the background, so
+    the page never waits for the network walk (~5000 folders on YK-10)."""
+    while True:
+        time.sleep(NETWORK_HASH_TTL / 2)
+        try:
+            with LOCK:
+                reg = load_registry()
+            for rep in reg["reports"]:
+                if rep.get("archived"):
+                    continue
+                for env, rel in rep["instances"].items():
+                    if env not in ENVS or not ENVS[env]["root"] or not rel:
+                        continue
+                    root = env_root(env) / rel
+                    hit = _HASH_CACHE.get(str(root).lower())
+                    if (str(root).startswith("\\\\") and root.is_dir()
+                            and (not hit or time.time() - hit[0]
+                                 > NETWORK_HASH_TTL / 2)):
+                        _read_project_info(root)
+        except Exception:  # noqa: BLE001 - next round retries
+            log.exception("hash refresh failed")
 
 
 def _expression_files(root: Path) -> list[Path]:
@@ -1536,64 +1577,66 @@ def build_state() -> dict:
         if dirty:
             save_registry(reg)
 
-        reports, archived = [], []
-        for rep in reg["reports"]:
-            versions = reg["versions"].get(rep["id"], [])
-            if rep.get("archived"):
-                archived.append(_archived_info(rep, versions))
+    # Folder hashes are read over the network: outside LOCK, so
+    # actions do not wait for them (reg is this call's own copy).
+    reports, archived = [], []
+    for rep in reg["reports"]:
+        versions = reg["versions"].get(rep["id"], [])
+        if rep.get("archived"):
+            archived.append(_archived_info(rep, versions))
+            continue
+        instances = {}
+        for env, rel in rep["instances"].items():
+            if env not in ENVS or not ENVS[env]["root"]:
                 continue
-            instances = {}
-            for env, rel in rep["instances"].items():
-                if env not in ENVS or not ENVS[env]["root"]:
-                    continue
-                if rel in projects[env]:
-                    instances[env] = _instance_info(
-                        env, rel, projects[env][rel], versions)
-                else:
-                    instances[env] = {"exists": False, "rel": rel,
-                                      "path": str(env_root(env) / rel)}
-            reports.append({
-                "id": rep["id"],
-                "name": rep["name"],
-                "latest": _latest(versions),
-                "versions": sorted(versions,
-                                   key=lambda v: version_key(v["version"]),
-                                   reverse=True),
-                "instances": instances,
-                "service": _service_info(reg, rep, instances),
-                "pbi_refresh": report_refresh(reg, rep),
-                "prod": reg["prod_transfers"].get(rep["id"], []),
-            })
+            if rel in projects[env]:
+                instances[env] = _instance_info(
+                    env, rel, projects[env][rel], versions)
+            else:
+                instances[env] = {"exists": False, "rel": rel,
+                                  "path": str(env_root(env) / rel)}
+        reports.append({
+            "id": rep["id"],
+            "name": rep["name"],
+            "latest": _latest(versions),
+            "versions": sorted(versions,
+                               key=lambda v: version_key(v["version"]),
+                               reverse=True),
+            "instances": instances,
+            "service": _service_info(reg, rep, instances),
+            "pbi_refresh": report_refresh(reg, rep),
+            "prod": reg["prod_transfers"].get(rep["id"], []),
+        })
 
-        unassigned = []
-        for env in ENV_ORDER:
-            ignored = set(reg["ignored"].get(env, []))
-            for rel, pbip in projects[env].items():
-                if (env, rel) in assigned or rel in ignored:
-                    continue
-                unassigned.append({"env": env, "rel": rel, "pbip": pbip})
+    unassigned = []
+    for env in ENV_ORDER:
+        ignored = set(reg["ignored"].get(env, []))
+        for rel, pbip in projects[env].items():
+            if (env, rel) in assigned or rel in ignored:
+                continue
+            unassigned.append({"env": env, "rel": rel, "pbip": pbip})
 
-        envs = []
-        for env in CONFIG["envs"]:
-            root = env["root"]
-            envs.append(dict(env, configured=bool(root),
-                             reachable=bool(root) and Path(root).is_dir(),
-                             manual=env["kind"] == "manual"))
-        return {
-            "envs": envs,
-            "reports": reports,
-            "archived": archived,
-            "unassigned": unassigned,
-            "journal": list(reversed(reg["journal"][-80:])),
-            "now": now_iso(),
-            "version": __version__,
-            "repo_url": CONFIG.get("repo_url", ""),
-            "dwh": dwh_state(),
-            "compare": compare_summary(),
-            "nightly": nightly_state(),
-            "pbi": pbi_state(),
-            "inventory": inventory_brief(),
-        }
+    envs = []
+    for env in CONFIG["envs"]:
+        root = env["root"]
+        envs.append(dict(env, configured=bool(root),
+                         reachable=bool(root) and Path(root).is_dir(),
+                         manual=env["kind"] == "manual"))
+    return {
+        "envs": envs,
+        "reports": reports,
+        "archived": archived,
+        "unassigned": unassigned,
+        "journal": list(reversed(reg["journal"][-80:])),
+        "now": now_iso(),
+        "version": __version__,
+        "repo_url": CONFIG.get("repo_url", ""),
+        "dwh": dwh_state(),
+        "compare": compare_summary(),
+        "nightly": nightly_state(),
+        "pbi": pbi_state(),
+        "inventory": inventory_brief(),
+    }
 
 
 # ----------------------------------------------------------- actions
@@ -2470,7 +2513,7 @@ def pbi_envs() -> list[str]:
 
 def _local_content(root: Path) -> tuple[dict, str]:
     """Content map and hash of a local project, cached by its hash."""
-    digest, _ = project_hash(root)
+    digest, _, _ = cached_project_info(root)
     key = digest + "|" + SERVER_RE.pattern
     cached = _SNAP_CACHE.get(key)
     if cached is None:
@@ -4786,9 +4829,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, page, "text/html; charset=utf-8")
         elif self.path.split("?")[0] == "/api/state":
             if "fresh=1" in self.path:
-                _HASH_CACHE.clear()
+                clear_hash_cache()
             try:
-                self._send(200, build_state())
+                self._send(200, shared_state())
             except Exception as exc:  # noqa: BLE001 - shown in the UI
                 log.exception("state failed")
                 self._send(500, {"code": "internal", "params":
@@ -4815,7 +4858,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not name.startswith(("nightly_", "get_config", "test_",
                                 "refresh_dwh", "compare_dwh", "pbi_")):
-            _HASH_CACHE.clear()  # the action may change report folders
+            clear_hash_cache()  # the action may change report folders
         try:
             size = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(size) or b"{}")
@@ -4826,6 +4869,24 @@ class Handler(BaseHTTPRequestHandler):
             log.exception("action %s failed", name)
             self._send(500, {"code": "internal",
                              "params": {"detail": str(exc)}})
+
+
+_STATE_LOCK = threading.Lock()
+_STATE_LAST: dict = {"started": 0.0, "state": None}
+
+
+def shared_state() -> dict:
+    """build_state for the page: requests that arrive while one is being
+    built wait for it and get the next one built after they came - not a
+    queue of builds (the page asks every 10 s, a build may take seconds)."""
+    asked = time.time()
+    with _STATE_LOCK:
+        if _STATE_LAST["state"] is not None and _STATE_LAST["started"] >= asked:
+            return _STATE_LAST["state"]
+        started = time.time()
+        state = build_state()
+        _STATE_LAST.update(started=started, state=state)
+        return state
 
 
 def _warm_up() -> None:
@@ -4865,6 +4926,7 @@ def main() -> None:
     # First read of network report folders takes a while: warm the cache
     # before the page asks for it (after the one-time hash migration).
     threading.Thread(target=_warm_up, daemon=True).start()
+    threading.Thread(target=_hash_refresher, daemon=True).start()
     threading.Thread(target=_inventory_timer, daemon=True).start()
     _load_queue()
     try:

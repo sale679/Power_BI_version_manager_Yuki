@@ -29,6 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from ctypes import wintypes
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -921,14 +922,32 @@ def _history(rows: list[dict], exc_key: str) -> dict:
                 "error_path": err["path"]}
     # "first": start of the oldest refresh known - how long an item has
     # been failing when there is no success in the history.
+    # "ok_secs": how long the last successful refreshes took (newest
+    # first) - the page estimates from them how long a running one lasts.
     out: dict = {"last": one(rows[0]) if rows else None, "last_ok": None,
                  "first": rows[-1].get("startTime") if rows else None,
-                 "n": len(rows)}
+                 "n": len(rows), "ok_secs": []}
     for row in rows:
-        if str(row.get("status", "")).lower() in ("completed", "success"):
+        if str(row.get("status", "")).lower() not in ("completed",
+                                                       "success"):
+            continue
+        if out["last_ok"] is None:
             out["last_ok"] = row.get("endTime")
-            break
+        secs = _duration(row.get("startTime"), row.get("endTime"))
+        if secs is not None and len(out["ok_secs"]) < 5:
+            out["ok_secs"].append(secs)
     return out
+
+
+def _duration(start: Any, end: Any) -> Optional[int]:
+    """Seconds between two ISO times of the refresh history, or None."""
+    try:
+        a = datetime.fromisoformat(str(start).replace("Z", "+00:00"))
+        b = datetime.fromisoformat(str(end).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    secs = int((b - a).total_seconds())
+    return secs if secs >= 0 else None
 
 
 def _encode(parts: dict) -> list[dict]:

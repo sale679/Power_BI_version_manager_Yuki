@@ -1285,6 +1285,21 @@ function modelsTab(d) {
         <td class="cpath">${esc((h.sources || []).join(" | "))}</td></tr>`).join("")}</table>`)).join("")}` : ""}`;
 }
 
+/* Usual refresh time of a model: the median of its last successful
+   refreshes in the Service history (up to 5), seconds; null - unknown. */
+function usualSecs(m) {
+  const s = (((m || {}).history || {}).ok_secs || []).slice().sort((a, b) => a - b);
+  return s.length ? s[Math.floor(s.length / 2)] : null;
+}
+function usualTitle(m) {
+  const s = ((m || {}).history || {}).ok_secs || [];
+  return `Последние успешные обновления в Service длились: ${s.map(fmtMin).join(", ")}. Оценка — по среднему из них (медиане).`;
+}
+function fmtMin(secs) {
+  const m = Math.round(secs / 60);
+  return m < 1 ? "меньше минуты" : m < 60 ? m + " мин" : Math.floor(m / 60) + " ч" + (m % 60 ? " " + (m % 60) + " мин" : "");
+}
+
 /* The refresh queue: what runs now, what waits - in an order you set. */
 function queueBox(d) {
   const q = CONN.queue || [], run = CONN.running || [];
@@ -1293,8 +1308,18 @@ function queueBox(d) {
   const label = id => { const m = byId.get(id); return m ? `<b>${esc(m.name)}</b> <span class="muted">${esc(m.workspace)}</span>` : esc(id); };
   const nw = new Set(CONN.notWaited || []);
   const full = run.filter(id => !nw.has(id)).length >= (CONN.parallel || 1);
-  const since = id => { const m = byId.get(id); const l = ((m || {}).history || {}).last || {}; return l.start ? ` <span class="muted">с ${shortDT(l.start)}</span>` : ""; };
-  return `<div class="qbox"><div class="qhead">Обновляется ${run.length} из ${run.length + q.length}, ждёт ${q.length}.
+  const left = id => { const m = byId.get(id), u = usualSecs(m), l = ((m || {}).history || {}).last || {};
+    return u === null || !l.start ? null : u - (Date.now() - Date.parse(l.start)) / 1000; };
+  const since = id => { const m = byId.get(id); const l = ((m || {}).history || {}).last || {}; const u = usualSecs(m), r = left(id);
+    return (l.start ? ` <span class="muted">с ${shortDT(l.start)}</span>` : "")
+      + (u === null ? "" : ` <span class="muted" title="${esc(usualTitle(m))}">· обычно ~${fmtMin(u)}${r === null ? "" : r > 0 ? `, осталось ~<b>${fmtMin(r)}</b>` : `, уже дольше обычного на ${fmtMin(-r)}`}</span>`); };
+  const usualQ = id => { const u = usualSecs(byId.get(id)); return u === null ? "" : ` <span class="muted" title="${esc(usualTitle(byId.get(id)))}">· обычно ~${fmtMin(u)}</span>`; };
+  // When the whole queue is done (one at a time), if every duration is known.
+  const total = (() => { if (!q.length || (CONN.parallel || 1) > 1) return null;
+    const rs = run.filter(id => !nw.has(id)).map(left), qs = q.map(id => usualSecs(byId.get(id)));
+    if ([...rs, ...qs].some(x => x === null)) return null;
+    return rs.reduce((a, x) => a + Math.max(0, x), 0) + qs.reduce((a, x) => a + x, 0); })();
+  return `<div class="qbox"><div class="qhead">Обновляется ${run.length} из ${run.length + q.length}, ждёт ${q.length}.${total !== null ? ` Вся очередь — примерно ${fmtMin(total)}.` : ""}
       <span class="muted grow">${!q.length ? "" : CONN.paused ? "<b>Пауза</b> — новые не начинаются." : CONN.window ? `<b>Ждёт до ${esc(CONN.windowUntil || "конца окна")}</b>: сейчас восстанавливается база Yuki-BI, запрос к ней оборвётся. Модель, которая Yuki-BI не читает, можно запустить кнопкой «▶ сейчас».` : full ? "Следующее начнётся, когда закончится текущее." : "Начнётся в течение 15 секунд."}</span>
       <button class="btn sm" id="cnQPause">${CONN.paused ? "▶ Продолжить" : "⏸ Пауза очереди"}</button>
       ${q.length ? `<button class="btn sm" id="cnQClear">Очистить</button>` : ""}</div>
@@ -1302,7 +1327,7 @@ function queueBox(d) {
       <button class="ibtn" data-qrun="pause" data-qid="${esc(id)}" title="Отменить и поставить в конец очереди — пойдёт по одному после текущих">⏸ пауза</button>
       <button class="ibtn" data-qrun="cancel" data-qid="${esc(id)}" title="Отменить обновление">✕ отменить</button>
       ${nw.has(id) ? "" : `<button class="ibtn" data-qrun="nowait" data-qid="${esc(id)}" title="Очередь пойдёт дальше, а Service доделает это обновление сам">не ждать</button>`}</div>`).join("")}
-    ${q.map((id, i) => `<div class="qrow"><span class="qn">${i + 1}</span><span class="grow">${label(id)}</span>
+    ${q.map((id, i) => `<div class="qrow"><span class="qn">${i + 1}</span><span class="grow">${label(id)}${usualQ(id)}</span>
       <button class="ibtn" data-qmv="now" data-qid="${esc(id)}" title="Запустить сразу, не дожидаясь очереди${CONN.window ? " и конца окна restore Yuki-BI" : ""}">▶ сейчас</button>
       <button class="ibtn" data-qmv="first" data-qid="${esc(id)}" title="Обновить первым" ${i === 0 ? "disabled" : ""}>⤒ первым</button>
       <button class="ibtn" data-qmv="up" data-qid="${esc(id)}" title="Выше" ${i === 0 ? "disabled" : ""}>↑</button>
@@ -2494,22 +2519,33 @@ $("#pickNone").onclick = () => { S.reports.forEach(r => hidden.add(r.id)); saveH
 $("#pickClose").onclick = () => $("#pickPop").classList.remove("show");
 document.addEventListener("click", () => $("#pickPop").classList.remove("show"));
 
+/* The page redraws itself every 10 s: the block is replaced only when it
+   changed, and a report already chosen in a list survives a redraw. */
+const UA_SEL = new Map();
+let UA_HTML = null;
 function renderUnassigned() {
   const box = $("#unassignedBox");
-  if (!S.unassigned.length) { box.innerHTML = ""; return; }
+  if (!S.unassigned.length) { box.innerHTML = ""; UA_HTML = ""; return; }
   const opts = S.reports.map(r => `<option value="${esc(r.id)}">${esc(r.name)}</option>`).join("");
-  box.innerHTML = `<h2>Найдены папки отчётов без привязки (${S.unassigned.length})
+  const html = `<h2>Найдены папки отчётов без привязки (${S.unassigned.length})
       <button class="btn sm primary" data-act="autolink">${ICON.wand}Разобрать автоматически</button></h2>
     <div class="sub" style="margin:-4px 0 10px">«Разобрать автоматически» объединит копии с одинаковым именем .pbip в один отчёт.
       Остальные привяжите вручную или скройте.</div>
-    <div class="cards">${S.unassigned.map((u, k) => `<div class="card">
+    <div class="cards">${S.unassigned.map(u => { const key = esc(u.env + "|" + u.rel); return `<div class="card">
       ${envTag(u.env)} <b>${esc(u.pbip)}</b>
       <div class="p">${esc(u.rel)}</div>
       <div style="display:flex;gap:6px;flex-wrap:wrap">
-        <select id="ua${k}"><option value="">— к отчёту… —</option>${opts}<option value="__new">+ новый отчёт</option></select>
-        <button class="btn sm" data-act="link" data-k="${k}">Привязать</button>
-        <button class="btn sm" data-act="ignore" data-k="${k}">Скрыть</button>
-      </div></div>`).join("")}</div>`;
+        <select data-ua="${key}"><option value="">— к отчёту… —</option>${opts}<option value="__new">+ новый отчёт</option></select>
+        <button class="btn sm" data-act="link" data-k="${key}">Привязать</button>
+        <button class="btn sm" data-act="ignore" data-k="${key}">Скрыть</button>
+      </div></div>`; }).join("")}</div>`;
+  if (html === UA_HTML) return;
+  UA_HTML = html;
+  box.innerHTML = html;
+  box.querySelectorAll("select[data-ua]").forEach(s => {
+    if (UA_SEL.has(s.dataset.ua)) s.value = UA_SEL.get(s.dataset.ua);
+    s.onchange = () => UA_SEL.set(s.dataset.ua, s.value);
+  });
 }
 
 /* ---------- archived reports (bottom of the page) ---------- */
@@ -3206,9 +3242,10 @@ document.addEventListener("click", async ev => {
       return load();
     }
     if (act === "link" || act === "ignore") {
-      const u = S.unassigned[+k];
+      const u = S.unassigned.find(x => x.env + "|" + x.rel === k);
+      if (!u) return load();
       if (act === "ignore") { await api("ignore", { env: u.env, rel: u.rel }); return load(); }
-      const sel = $("#ua" + k).value;
+      const sel = (b.closest(".card").querySelector("select[data-ua]") || {}).value;
       if (!sel) return toast("Выберите отчёт", true);
       const body = { env: u.env, rel: u.rel };
       if (sel === "__new") {

@@ -712,5 +712,52 @@ class CredRejectedTest(unittest.TestCase):
              "message": "The gateway is unreachable"}))
 
 
+class StateSpeedTest(unittest.TestCase):
+    """Page requests share one state build; a cleared hash is not put back
+    by a refresh that started before the clear."""
+
+    def test_shared_state_single_flight(self):
+        import threading
+        import time
+        calls = []
+        orig = rm.build_state
+
+        def slow():
+            calls.append(1)
+            time.sleep(0.3)
+            return {"n": len(calls)}
+        rm.build_state = slow
+        rm._STATE_LAST.update(started=0.0, state=None)
+        try:
+            out = []
+            ts = [threading.Thread(target=lambda: out.append(rm.shared_state()))
+                  for _ in range(6)]
+            for t in ts:
+                t.start()
+                time.sleep(0.02)
+            for t in ts:
+                t.join()
+        finally:
+            rm.build_state = orig
+            rm._STATE_LAST.update(started=0.0, state=None)
+        self.assertEqual(len(out), 6)
+        self.assertLessEqual(len(calls), 2)
+
+    def test_refresh_after_clear_is_dropped(self):
+        root = Path(tempfile.mkdtemp())
+        orig = rm.project_hash
+
+        def hashing(path, algo=rm.HASH_ALGO):
+            rm.clear_hash_cache()   # an action ran meanwhile
+            return "x" * 64, 0.0
+        rm.project_hash = hashing
+        try:
+            rm._read_project_info(root)
+        finally:
+            rm.project_hash = orig
+            shutil.rmtree(root, ignore_errors=True)
+        self.assertNotIn(str(root).lower(), rm._HASH_CACHE)
+
+
 if __name__ == "__main__":
     unittest.main()
