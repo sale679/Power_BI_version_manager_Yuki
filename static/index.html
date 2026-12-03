@@ -344,6 +344,11 @@ td.cpath { font-family: Consolas, monospace; font-size: 12px; overflow-wrap: any
 .qhead .grow { flex: 1; }
 .odblock { border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; margin-top: 14px; }
 .odblock summary { color: var(--text); font-size: 13.5px; margin: 0; }
+.agrp { border: 1px solid var(--line); border-radius: 10px; padding: 6px 12px; margin-top: 6px; background: var(--panel-2); }
+.agrp summary { color: var(--text); font-size: 13px; margin: 0; padding: 3px 0; display: list-item; }
+.agrp summary .st { margin-left: 6px; }
+.agrp-del { float: right; margin-top: -2px; }
+.agrp-body { margin-top: 4px; }
 .qn { width: 22px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
 .oacard { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-top: 10px; background: var(--panel-2); }
 .oahead { font-size: 13.5px; margin-bottom: 4px; }
@@ -574,6 +579,7 @@ const ERR = {
   pbi_operation_timeout: "Power BI не ответил за 10 минут — проверьте результат кнопкой «Сверить».",
   bad_env: p => `Неизвестная среда ${p.env || ""}.`,
   pbi_model_linked: "Отчёт привязан для публикации — модель берётся из этой привязки («Привязать…» в ячейке).",
+  del_not_aside: p => `«${p.item || ""}» уже не на вкладках «Старые» / «Тест и без расписания» — нажмите «Обновить данные» и проверьте ещё раз.`,
   del_not_old: p => `«${p.item || ""}» уже не в «Старых» — нажмите «Обновить данные» и проверьте ещё раз.`,
   del_not_unused: p => `«${p.connection || ""}» уже не помечено как неиспользуемое — нажмите «Обновить данные» и проверьте ещё раз.`,
   tg_not_configured: "Не найдены TELEGRAM_TOKEN / TELEGRAM_CHAT_ID (ищу в .env: ALERTS, updating_tables, PLAN\\Python).",
@@ -1193,8 +1199,9 @@ function usedList(list) {
 }
 
 function connTab(d) {
-  const rows = d.connections.filter(c => !oldConn(c) && (!CONN.onlyBad || c.status === "unused" || (c.failing || []).some(f => f.exact))
-    && connMatch(c.name, c.path, c.gateway, c.kind, ...c.used_by.map(u => u.name))).map(c => {
+  const rowsC = d.connections.filter(c => !oldConn(c) && (!CONN.onlyBad || c.status === "unused" || (c.failing || []).some(f => f.exact))
+    && connMatch(c.name, c.path, c.gateway, c.kind, ...c.used_by.map(u => u.name)));
+  const rowOf = c => {
     const [cls, txt] = CONN_ST[c.status] || ["s-wait", c.status];
     const lg = c.log;
     const logNames = lg ? lg.datasets.filter(x => x.name).map(x => x.name) : [];
@@ -1211,14 +1218,22 @@ function connTab(d) {
         ${c.status === "unused" && (c.same_path_used || []).length ? `<div class="muted">тот же сервер / файл используется через: ${esc(c.same_path_used.join(", "))}</div>` : ""}
         ${c.status === "log" ? `<div class="muted">в ваших рабочих областях не используется, но шлюз обращался к этому источнику ${shortDT(lg.last)}${hiddenN ? ` — моделей вне ваших рабочих областей: ${hiddenN}` : ""}${logNames.length ? `; ${esc(logNames.join(", "))}` : ""}</div>` : ""}</td>
       <td class="num">${lg ? shortDT(lg.last) : c.type === "OnPremisesGateway" ? "не было" : `<span class='muted'>${c.type === "OnPremisesGatewayPersonal" ? "личный шлюз" : "не через шлюз"}</span>`}</td></tr>`;
-  }).join("");
+  };
+  const gwGroup = c => c.type === "OnPremisesGateway" ? "Шлюз" + (c.gateway ? " " + c.gateway : "")
+    : c.type === "OnPremisesGatewayPersonal" ? "Личный шлюз" : "Облачные (не через шлюз)";
+  const cBad = c => c.status === "unused" || (c.failing || []).some(f => f.exact);
+  const cHead = `<tr><th>Подключение</th><th>Сервер / файл</th><th>Кто использует</th><th>Шлюз обращался</th></tr>`;
+  const rows = groupBy(rowsC, gwGroup, cs => cs.filter(cBad).length).map(([g, cs, nb]) =>
+    grpBlock("c|" + g, g, `${cs.length} ${plural(cs.length, "подключение", "подключения", "подключений")}`,
+      nb ? `<span class="st s-bad">лишних или с ошибкой ${nb}</span>` : "",
+      `<table class="nt">${cHead}${cs.sort((a, b) => (cBad(b) - cBad(a)) || (a.name || a.path).localeCompare(b.name || b.path)).map(rowOf).join("")}</table>`)).join("");
   const unused = d.connections.filter(c => c.status === "unused" || (c.failing || []).some(f => f.exact)).length;
   const extra = (d.log_sources || []).filter(s => connMatch(s.path, s.kind));
   return `<div class="nt-actions" style="margin:0 0 10px">
       <input type="search" id="cnQ" placeholder="Поиск: имя, сервер, файл, модель" value="${esc(CONN.q)}" style="flex:1;min-width:200px">
       ${CONN.q ? `<button class="btn sm" id="cnReset">✕ показать все</button>` : ""}
       <label class="check"><input type="checkbox" id="cnBad" ${CONN.onlyBad ? "checked" : ""}> только неиспользуемые и с ошибкой (${unused})</label></div>
-    ${d.connections.length ? `<table class="nt"><tr><th>Подключение</th><th>Сервер / файл</th><th>Кто использует</th><th>Шлюз обращался</th></tr>${rows || `<tr><td colspan="4" class="muted">ничего не найдено</td></tr>`}</table>`
+    ${d.connections.length ? rows || `<p class="muted">ничего не найдено</p>`
       : `<div class="alert">${d.signed_in ? "Список подключений не получен — см. ошибки выше." : "Список подключений появится после входа в Power BI (значок «Power BI» вверху). Пока — только журналы шлюза."}</div>`}
     ${extra.length ? `<h4>Источники из журнала шлюза без подключения в вашем списке</h4>
       <p class="muted" style="margin:-4px 0 8px">Шлюз к ним обращается, но подключения нет среди видимых вам — им владеет другая учётка, или это поток данных.</p>
@@ -1232,7 +1247,7 @@ function modelsTab(d) {
     const [cls, txt, det] = modelState(m);
     return { m, cls, txt, det, bad: cls === "s-bad" || cls === "s-warn" };
   }).filter(x => !CONN.onlyBad || x.bad);
-  const rows = ms.map(({ m, cls, txt, det }) => {
+  const rowOf = ({ m, cls, txt, det }) => {
     const last = (m.history || {}).last;
     return `<tr><td><a href="${esc(modelUrl(m))}" target="_blank" rel="noopener"><b>${esc(m.name)}</b></a>${m.kind === "dataflow" ? ` <span class="muted">поток данных</span>` : ""}${onDemand(m) ? ` <span class="pill" title="Автообновление выключено — обновляется по запросу">по запросу</span>` : testWs(m) ? ` <span class="pill" title="Тестовая рабочая область — ошибка обновления здесь не считается ошибкой">тест</span>` : ""}
         <div class="muted">${esc(m.personal ? "Моя рабочая область" : m.workspace)}${m.report && m.report !== m.name ? ` · в программе: ${esc(m.report)}` : ""}</div></td>
@@ -1242,7 +1257,11 @@ function modelsTab(d) {
       <td class="num">${last ? shortDT(last.end || last.start) : "—"}${m.history && m.history.last_ok && last && m.history.last_ok !== last.end ? `<div class="muted">успешно ${shortDT(m.history.last_ok)}</div>` : ""}${gwRefresh(m.log)}
         ${m.schedule ? `<div class="muted">${esc(schedText(m.schedule))}</div>` : ""}</td>
       <td class="cpath">${m.sources.map(s => `<div>${esc(s.connection ? s.connection : s.path)}${s.connection ? ` <span class="muted">${esc(s.path)}</span>` : ""}</div>`).join("")}</td></tr>`;
-  }).join("");
+  };
+  const mHead = `<tr><th>Модель</th><th>Состояние и что сделать</th><th>Обновление · расписание</th><th>Источники</th></tr>`;
+  const rows = groupBy(ms, x => wsName(x.m), xs => xs.filter(x => x.bad).length).map(([w, xs, nb]) =>
+    grpBlock("m|" + w, w, `${xs.length} ${plural(xs.length, "модель", "модели", "моделей")}`,
+      nb ? `<span class="st s-bad">проблемных ${nb}</span>` : "", `<table class="nt">${mHead}${xs.map(rowOf).join("")}</table>`)).join("");
   const hidden = (d.hidden_models || []).filter(h => connMatch(h.workspace, h.report, ...(h.tables || []), ...(h.sources || [])))
     .filter(h => !CONN.onlyBad || (h.refresh && h.refresh.last_failed));
   const nbad = d.models.filter(m => !aside(m) && ["s-bad", "s-warn"].includes(modelState(m)[0])).length
@@ -1252,16 +1271,18 @@ function modelsTab(d) {
       ${CONN.q || CONN.kind ? `<button class="btn sm" id="cnReset">✕ показать все</button>` : ""}
       <label class="check"><input type="checkbox" id="cnBad" ${CONN.onlyBad ? "checked" : ""}> только проблемные (${nbad})</label></div>
     ${(() => { const n = d.models.filter(m => !isOld(m) && aside(m)).length; return n ? `<p class="muted" style="margin:-4px 0 10px">Тестовые и «по запросу» (${n}) здесь не показываются — они на вкладке «Тест и без расписания».</p>` : ""; })()}
-    ${d.models.length ? `<table class="nt"><tr><th>Модель</th><th>Состояние и что сделать</th><th>Обновление · расписание</th><th>Источники</th></tr>${rows || `<tr><td colspan="4" class="muted">ничего не найдено</td></tr>`}</table>`
+    ${d.models.length ? rows || `<p class="muted">ничего не найдено</p>`
       : `<div class="alert">${d.signed_in ? "Модели не получены — см. ошибки выше." : "Список моделей появится после входа в Power BI. Ниже — что видно по журналу шлюза."}</div>`}
     ${hidden.length ? `<h4>${d.models.length ? "Модели вне ваших рабочих областей" : "Модели по журналу шлюза"} (${hidden.length})</h4>
       <p class="muted" style="margin:-4px 0 8px">Шлюз обновлял их, но в Service они вам не видны — имени нет, узнать можно по таблицам.</p>
-      <table class="nt"><tr><th>Таблицы модели</th><th>Обновление через шлюз</th><th>Источники</th></tr>
-      ${hidden.map(h => `<tr><td>${h.report ? `<b>${esc(h.report)}</b><br>` : ""}<span class="muted">${esc((h.tables || []).slice(0, 6).join(", "))}${(h.tables || []).length > 6 ? "…" : ""}</span>
+      ${groupBy(hidden, h => h.workspace ? "Рабочая область " + h.workspace : "Рабочая область неизвестна", hs => hs.filter(h => h.refresh && h.refresh.last_failed).length).map(([w, hs, nb]) =>
+        grpBlock("h|" + w, w, `${hs.length} ${plural(hs.length, "модель", "модели", "моделей")}`, nb ? `<span class="st s-bad">с ошибкой ${nb}</span>` : "",
+      `<table class="nt"><tr><th>Таблицы модели</th><th>Обновление через шлюз</th><th>Источники</th></tr>
+      ${hs.map(h => `<tr><td>${h.report ? `<b>${esc(h.report)}</b><br>` : ""}<span class="muted">${esc((h.tables || []).slice(0, 6).join(", "))}${(h.tables || []).length > 6 ? "…" : ""}</span>
           <div class="muted">${h.workspace ? "рабочая область " + esc(h.workspace) + " · " : ""}id ${esc(h.id.slice(0, 8))}…</div></td>
         <td class="num">${h.refresh ? (h.refresh.last_failed ? `<span class="st s-bad">ошибка ${shortDT(h.refresh.last_fail)}</span>${h.refresh.last_ok ? `<div class="muted">успешно ${shortDT(h.refresh.last_ok)}</div>` : ""}<div class="muted cerr">${esc(h.refresh.error || "")}</div>`
           : `<span class="st ${hoursAgo(h.refresh.last_ok) > 26 ? "s-warn" : "s-ok"}">${shortDT(h.refresh.last_ok)}</span>`) : shortDT(h.last)}</td>
-        <td class="cpath">${esc((h.sources || []).join(" | "))}</td></tr>`).join("")}</table>` : ""}`;
+        <td class="cpath">${esc((h.sources || []).join(" | "))}</td></tr>`).join("")}</table>`)).join("")}` : ""}`;
 }
 
 /* The refresh queue: what runs now, what waits - in an order you set. */
@@ -1273,7 +1294,7 @@ function queueBox(d) {
   const nw = new Set(CONN.notWaited || []);
   const full = run.filter(id => !nw.has(id)).length >= (CONN.parallel || 1);
   const since = id => { const m = byId.get(id); const l = ((m || {}).history || {}).last || {}; return l.start ? ` <span class="muted">с ${shortDT(l.start)}</span>` : ""; };
-  return `<div class="qbox"><div class="qhead">Идёт ${run.length}, ждут ${q.length}.
+  return `<div class="qbox"><div class="qhead">Обновляется ${run.length} из ${run.length + q.length}, ждёт ${q.length}.
       <span class="muted grow">${!q.length ? "" : CONN.paused ? "<b>Пауза</b> — новые не начинаются." : CONN.window ? `<b>Ждёт до ${esc(CONN.windowUntil || "конца окна")}</b>: сейчас восстанавливается база Yuki-BI, запрос к ней оборвётся. Модель, которая Yuki-BI не читает, можно запустить кнопкой «▶ сейчас».` : full ? "Следующее начнётся, когда закончится текущее." : "Начнётся в течение 15 секунд."}</span>
       <button class="btn sm" id="cnQPause">${CONN.paused ? "▶ Продолжить" : "⏸ Пауза очереди"}</button>
       ${q.length ? `<button class="btn sm" id="cnQClear">Очистить</button>` : ""}</div>
@@ -1344,7 +1365,7 @@ function connCounts(d) {
   const nOld = (CONN.old ? CONN.old.size : 0) + d.connections.filter(oldConn).length;
   return {
     fix: fix ? [fix, true] : null,
-    queue: (CONN.queue || []).length + (CONN.running || []).length ? [(CONN.running || []).length + "/" + (CONN.queue || []).length, false] : null,
+    queue: (CONN.queue || []).length + (CONN.running || []).length ? [(CONN.running || []).length + "/" + ((CONN.running || []).length + (CONN.queue || []).length), false] : null,
     aside: nAside ? [nAside, false] : null,
     old: nOld ? [nOld, false] : null,
     models: [d.models.filter(m => !aside(m)).length + (d.hidden_models || []).length, false, prob],
@@ -1417,7 +1438,8 @@ function drawConns() {
   if ($("#cnReset")) $("#cnReset").onclick = () => { CONN.q = ""; CONN.kind = ""; CONN.onlyBad = false; drawConns(); };
   document.querySelectorAll("[data-cnshow]").forEach(b => b.onclick = () => { CONN.tab = "models"; CONN.kind = b.dataset.cnshow; CONN.q = ""; drawConns(); });
   document.querySelectorAll("[data-cndel]").forEach(b => b.onclick = () => { clearTimeout(CONN.timer); delModal(b.dataset.cndel === "1" ? null : new Set([b.dataset.cndel])); });
-  document.querySelectorAll("[data-dfdel]").forEach(b => b.onclick = () => { clearTimeout(CONN.timer); dfDelModal(b.dataset.dfdel === "1" ? null : new Set([b.dataset.dfdel])); });
+  document.querySelectorAll("details[data-agrp]").forEach(x => x.ontoggle = () => { if (CONN.q || CONN.onlyBad || CONN.kind) return; const s = CONN.grpOpen || (CONN.grpOpen = new Set()); if (x.open) s.add(x.dataset.agrp); else s.delete(x.dataset.agrp); });
+  document.querySelectorAll("[data-itdel]").forEach(b => b.onclick = e => { e.preventDefault(); e.stopPropagation(); clearTimeout(CONN.timer); delItemsModal(b.dataset.pool, b.dataset.itdel === "*" ? null : new Set([b.dataset.itdel])); });
   document.querySelectorAll("[data-cnpwd]").forEach(b => b.onclick = () => { clearTimeout(CONN.timer); pwdModal(); });
   const q = $("#cnQ");
   if (q) q.oninput = () => { CONN.q = q.value; const pos = q.selectionStart; drawConns(); const q2 = $("#cnQ"); q2.focus(); q2.setSelectionRange(pos, pos); };
@@ -1617,34 +1639,62 @@ function delModal(preselect) {
   };
 }
 
-/* Old dataflows (tab «Старые») to delete in Service. */
-function dfDelModal(preselect) {
+/* Items the delete buttons may take: pool "old" (tab «Старые»), "aside"
+   (tab «Тест и без расписания»), "aside:<group key>" (one group of it). */
+function delPool(pool) {
   const d = CONN.data;
-  if (!d) return;
-  const list = d.models.filter(m => m.kind === "dataflow" && isOld(m)).sort((a, b) => a.workspace.localeCompare(b.workspace) || a.name.localeCompare(b.name));
-  if (!list.length) return toast("Старых потоков данных нет");
+  if (!d) return [];
+  if (pool === "old") return d.models.filter(isOld);
+  if (pool.startsWith("old:")) return d.models.filter(m => isOld(m) && wsName(m) === pool.slice(4));
+  const side = d.models.filter(m => !isOld(m) && (testWs(m) || onDemand(m)));
+  if (!pool.startsWith("aside:")) return side;
+  const key = pool.slice(6);
+  return side.filter(m => asideKey(m) === key);
+}
+function asideKey(m) { return (testWs(m) ? "test" : "od") + "|" + (m.personal ? "Моя рабочая область" : m.workspace || "—"); }
+
+/* Delete models / dataflows in Service: what each touches first, then a
+   confirmation. Service deletes the reports on a model together with it. */
+async function delItemsModal(pool, preselect) {
+  const list = delPool(pool).sort((a, b) => a.workspace.localeCompare(b.workspace) || a.name.localeCompare(b.name));
+  if (!list.length) return toast("Удалять нечего");
+  openModal(`<h3>Удалить в Power BI Service</h3><p class="lead">Проверяю, что затронет удаление…</p>`, true);
+  let info;
+  try { info = (await api("pbi_delete_preview", { ids: list.map(m => m.id) })).items; } catch (e) { toast(errText(e), true); return connModal(); }
+  const byId = new Map(info.map(x => [x.id, x]));
   const pre = preselect || new Set(list.map(m => m.id));
-  const okText = m => { const h = m.history || {}; return h.last_ok ? `${h.last_ok_from === "data" ? "данные записаны" : "успешно"} ${shortDT(h.last_ok).split(" ")[0]}` : "успешных не было"; };
-  openModal(`<h3>Удалить старые потоки данных</h3>
-    <p class="lead">Давно не обновлялись, и их не читает ни одна живая модель или поток. Удаление в Service <b>не отменить</b> — каждое записывается в журнал программы
-      (имя, рабочая область, владелец), чтобы при необходимости знать, что было.</p>
-    <h4>Потоки данных (${list.length}) <button class="link" id="dfAll">все</button> · <button class="link" id="dfNone">снять</button></h4>
-    <div class="pwlist">${list.map(m => `<label class="pwrow"><input type="checkbox" data-dfd="${esc(m.id)}" ${pre.has(m.id) ? "checked" : ""}>
-      <span class="grow"><b>${esc(m.name)}</b> <span class="muted">${esc(m.workspace)}${m.owner ? " · " + esc(m.owner) : ""}</span>
-      <br><span class="muted">${esc(okText(m))}</span></span></label>`).join("")}</div>
-    <div class="muted" style="margin-top:8px">Нужны права администратора или участника рабочей области и разрешение Dataflow.ReadWrite.All (то же, что для обновления потоков).</div>
-    <div class="foot"><button class="btn" id="dfNo">Отмена</button><button class="btn danger" id="dfGo">Удалить</button></div>`, true);
-  const boxes = () => [...document.querySelectorAll("[data-dfd]")];
-  $("#dfAll").onclick = () => boxes().forEach(b => b.checked = true);
-  $("#dfNone").onclick = () => boxes().forEach(b => b.checked = false);
-  $("#dfNo").onclick = () => connModal();
-  $("#dfGo").onclick = async () => {
-    const ids = boxes().filter(b => b.checked).map(b => b.dataset.dfd);
-    if (!ids.length) return toast("Отметьте потоки данных", true);
-    if (!await confirmBox("Удалить потоки данных?", `Будет удалено <b>${ids.length}</b> ${plural(ids.length, "поток данных", "потока данных", "потоков данных")} в Power BI Service. Это не отменить.`, "Удалить")) return dfDelModal(new Set(ids));
+  const okText = m => { const h = m.history || {}; return h.last_ok ? `${h.last_ok_from === "data" ? "данные записаны" : "успешно"} ${shortDT(h.last_ok).split(" ")[0]}` : "успешных обновлений нет"; };
+  const touch = x => {
+    if (!x) return "";
+    if (x.kind === "dataflow") return x.read_by.length ? `<br><span style="color:var(--old)">читают: ${esc(x.read_by.join(", "))}</span>` : `<br><span class="muted">никто не читает</span>`;
+    const parts = [];
+    if (x.reports === null) parts.push(`<span class="muted">отчёты рабочей области прочитать не удалось</span>`);
+    else if (x.reports.length) parts.push(`<span style="color:var(--bad)">вместе с моделью удалится отчёт: ${esc(x.reports.join(", "))}</span>`);
+    else parts.push(`<span class="muted">отчёта с тем же именем в рабочей области нет</span>`);
+    if (x.links.length) parts.push(`<span style="color:var(--old)">привязана в программе: ${esc(x.links.map(l => l.name + " (" + l.env + ")").join(", "))} — привязка снимется</span>`);
+    return "<br>" + parts.join("<br>");
+  };
+  openModal(`<h3>Удалить в Power BI Service</h3>
+    <p class="lead">Удаление <b>не отменить</b>. Service удаляет модель вместе с отчётами на ней (и плитками дашбордов). Точный список отчётов Power BI отдаёт
+      только с разрешением Report.Read.All, которого у программы нет, — ниже отчёты с тем же именем в той же рабочей области. Каждое удаление записывается в журнал программы.</p>
+    <h4>Отмечено (${list.length}) <button class="link" id="idAll">все</button> · <button class="link" id="idNone">снять</button></h4>
+    <div class="pwlist">${list.map(m => `<label class="pwrow"><input type="checkbox" data-idd="${esc(m.id)}" ${pre.has(m.id) ? "checked" : ""}>
+      <span class="grow"><b>${esc(m.name)}</b> <span class="muted">${m.kind === "dataflow" ? "поток данных" : "модель"} · ${esc(m.personal ? "Моя рабочая область" : m.workspace)}${m.owner ? " · " + esc(m.owner) : ""}</span>
+      <br><span class="muted">${esc(okText(m))}</span>${touch(byId.get(m.id))}</span></label>`).join("")}</div>
+    <div class="muted" style="margin-top:8px">Нужны права администратора или участника рабочей области. Для потоков данных — ещё разрешение Dataflow.ReadWrite.All (то же, что для их обновления).</div>
+    <div class="foot"><button class="btn" id="idNo">Отмена</button><button class="btn danger" id="idGo">Удалить</button></div>`, true);
+  const boxes = () => [...document.querySelectorAll("[data-idd]")];
+  $("#idAll").onclick = () => boxes().forEach(b => b.checked = true);
+  $("#idNone").onclick = () => boxes().forEach(b => b.checked = false);
+  $("#idNo").onclick = () => connModal();
+  $("#idGo").onclick = async () => {
+    const ids = boxes().filter(b => b.checked).map(b => b.dataset.idd);
+    if (!ids.length) return toast("Отметьте, что удалить", true);
+    const nRep = ids.reduce((n, id) => n + (((byId.get(id) || {}).reports) || []).length, 0);
+    if (!await confirmBox("Удалить в Power BI Service?", `Будет удалено <b>${ids.length}</b> ${plural(ids.length, "объект", "объекта", "объектов")}${nRep ? `, вместе с ними — <b>${nRep}</b> ${plural(nRep, "отчёт", "отчёта", "отчётов")}` : ""}. Это не отменить.`, "Удалить")) return delItemsModal(pool, new Set(ids));
     let job;
-    try { job = (await api("pbi_delete_dataflows", { ids })).job; } catch (e) { return toast(errText(e), true); }
-    delProgress(job, "Удаление потоков данных");
+    try { job = (await api("pbi_delete_items", { ids })).job; } catch (e) { return toast(errText(e), true); }
+    delProgress(job, "Удаление в Power BI Service");
   };
 }
 
@@ -1698,13 +1748,30 @@ function oldConn(c) {
 /* Kept apart from errors and counters: tabs «Тест и без расписания» and «Старые». */
 function aside(m) { return isOld(m) || onDemand(m) || testWs(m); }
 
-function asideList(list) {
+function wsName(m) { return m.personal ? "Моя рабочая область" : m.workspace || "—"; }
+/* [[key, items, nBad]] - groups with problems first, then by name. */
+function groupBy(list, keyOf, badOf) {
+  const by = new Map();
+  list.forEach(x => { const k = keyOf(x); if (!by.has(k)) by.set(k, []); by.get(k).push(x); });
+  return [...by.entries()].map(([k, xs]) => [k, xs, badOf(xs)]).sort((a, b) => b[2] - a[2] || a[0].localeCompare(b[0]));
+}
+/* One collapsible group. Open ones are remembered (the window redraws
+   itself); a search or a filter opens all. */
+function grpBlock(key, title, sub, badge, body, extra = "") {
+  const open = CONN.q || CONN.onlyBad || CONN.kind || (CONN.grpOpen || new Set()).has(key);
+  return `<details class="agrp" data-agrp="${esc(key)}" ${open ? "open" : ""}>
+    <summary><b>${esc(title)}</b> <span class="muted">— ${sub}</span>${badge ? " " + badge : ""}${extra}</summary>
+    <div class="agrp-body">${body}</div></details>`;
+}
+
+function asideList(list, showWs = true, pool = "aside") {
   list = list.slice().sort((a, b) => (modelState(a)[0] === "s-bad" ? 0 : 1) - (modelState(b)[0] === "s-bad" ? 0 : 1) || a.name.localeCompare(b.name));
   return list.map(m => { const [cls, txt, det] = modelState(m); const last = (m.history || {}).last || {};
-    return `<div class="qrow"><span class="grow"><a href="${esc(modelUrl(m))}" target="_blank" rel="noopener"><b>${esc(m.name)}</b></a> <span class="muted">${esc(m.workspace)}${m.kind === "dataflow" ? " · поток данных" : ""}</span>
+    return `<div class="qrow"><span class="grow"><a href="${esc(modelUrl(m))}" target="_blank" rel="noopener"><b>${esc(m.name)}</b></a> <span class="muted">${showWs ? esc(m.workspace) : ""}${m.kind === "dataflow" ? `${showWs ? " · " : ""}поток данных` : ""}</span>
       ${cls === "s-bad" && det ? `<div class="muted cerr">${esc(det)}</div>` : ""}</span>
       <span class="st ${cls}" title="${esc(det || "")}">${esc(txt)}</span><span class="muted" style="min-width:96px;text-align:right">${last.end || last.start ? shortDT(last.end || last.start) : "—"}</span>
-      ${m.refreshable !== false ? `<button class="ibtn" data-cnref="${esc(m.id)}" ${(CONN.queue || []).includes(m.id) || String(last.status || "").toLowerCase() === "unknown" ? "disabled" : ""}>Обновить</button>` : ""}</div>`; }).join("");
+      ${m.refreshable !== false ? `<button class="ibtn" data-cnref="${esc(m.id)}" ${(CONN.queue || []).includes(m.id) || String(last.status || "").toLowerCase() === "unknown" ? "disabled" : ""}>Обновить</button>` : ""}
+      <button class="ibtn" data-itdel="${esc(m.id)}" data-pool="${esc(pool)}" title="Удалить в Service">Удалить…</button></div>`; }).join("");
 }
 
 function asideTab(d) {
@@ -1712,11 +1779,16 @@ function asideTab(d) {
   const od = d.models.filter(m => !isOld(m) && !testWs(m) && onDemand(m));
   if (!test.length && !od.length) return "";
   const nbad = l => l.filter(m => modelState(m)[0] === "s-bad").length;
-  const sec = (title, list, hint) => list.length ? `<h4 style="margin-top:14px">${title} — ${list.length}${nbad(list) ? `, не обновилось ${nbad(list)}` : ""}</h4>
-    <div class="muted" style="margin:-4px 0 8px">${hint}</div>${asideList(list)}` : "";
+  const groups = (sid, list) => groupBy(list, wsName, nbad).map(([w, ms, bad]) => {
+    const key = sid + "|" + w, pool = "aside:" + key;
+    return grpBlock(key, w, `${ms.length} ${plural(ms.length, "модель", "модели", "моделей")}`, bad ? `<span class="st s-bad">не обновилось ${bad}</span>` : "",
+      asideList(ms, false, pool), `<button class="ibtn agrp-del" data-itdel="*" data-pool="${esc(pool)}" title="Удалить модели этой группы в Service — по отметкам">Удалить…</button>`);
+  }).join("");
+  const sec = (sid, title, list, hint) => list.length ? `<h4 style="margin-top:14px">${title} — ${list.length}${nbad(list) ? `, не обновилось ${nbad(list)}` : ""}</h4>
+    <div class="muted" style="margin:-4px 0 8px">${hint}</div>${groups(sid, list)}` : "";
   return `<p class="lead">Здесь то, что не обновилось — не ошибка: в «Что исправить», в счётчики, в «Обновить все» и в Telegram эти модели не попадают. Обновляйте по одной, когда нужно.</p>
-    ${sec("Тестовые рабочие области", test, "Test, Development и подобные: там часто что-то не обновлено специально.")}
-    ${sec("Без расписания (по запросу)", od, "Автообновление выключено специально; у потоков данных — последнее обновление запущено вручную.")}`;
+    ${sec("test", "Тестовые рабочие области", test, "Test, Development и подобные: там часто что-то не обновлено специально.")}
+    ${sec("od", "Без расписания (по запросу)", od, "Автообновление выключено специально; у потоков данных — последнее обновление запущено вручную.")}`;
 }
 
 function oldTab(d) {
@@ -1728,9 +1800,10 @@ function oldTab(d) {
   return `<p class="lead">Не обновлялись успешно больше ${STALE_DAYS} дней (или ни разу, хотя созданы давно), а поток данных при этом не читает ни одна живая модель или поток.
       Здесь они только для справки: в «Что исправить», счётчики, списки моделей и подключений, «Обновить все» и Telegram не попадают.
       Если что-то из этого нужно — обновите, и оно вернётся на свои вкладки. Ненужное лучше удалить в Service.</p>
-    ${ms.some(m => m.kind === "dataflow") ? `<div style="margin:-4px 0 10px"><button class="btn sm danger" data-dfdel="1">Удалить старые потоки данных…</button></div>` : ""}
-    ${ms.length ? `<table class="nt"><tr><th>Модель / поток данных</th><th>Последнее успешное</th><th>Последняя попытка</th><th>Кто читает</th><th></th></tr>
-      ${ms.map(m => { const h = m.history || {}, l = h.last || {};
+    ${ms.length ? `<div style="margin:-4px 0 10px"><button class="btn sm danger" data-itdel="*" data-pool="old">Удалить старые…</button></div>` : ""}
+    ${groupBy(ms, wsName, () => 0).map(([w, gm]) => grpBlock("o|" + w, w, `${gm.length} ${plural(gm.length, "объект", "объекта", "объектов")}`, "",
+      `<table class="nt"><tr><th>Модель / поток данных</th><th>Последнее успешное</th><th>Последняя попытка</th><th>Кто читает</th><th></th></tr>
+      ${gm.map(m => { const h = m.history || {}, l = h.last || {};
         const readers = (m.read_by || []).map(id => byId.get(id)).filter(Boolean);
         return `<tr><td><a href="${esc(modelUrl(m))}" target="_blank" rel="noopener"><b>${esc(m.name)}</b></a>${m.kind === "dataflow" ? ` <span class="muted">поток данных</span>` : ""}
           <div class="muted">${esc(m.personal ? "Моя рабочая область" : m.workspace)}${m.owner ? " · " + esc(m.owner) : ""}</div></td>
@@ -1738,7 +1811,8 @@ function oldTab(d) {
           <td class="num">${l.start || l.end ? `${when(l.end || l.start)}<div class="muted">${esc(String(l.status || ""))}</div>` : "—"}</td>
           <td>${readers.length ? readers.map(r => `${esc(r.name)} <span class="muted">· ${esc(r.workspace)}</span>`).join("<br>") : `<span class="muted">${m.kind === "dataflow" ? "никто" : ""}</span>`}</td>
           <td>${m.refreshable !== false ? `<button class="ibtn" data-cnref="${esc(m.id)}" ${(CONN.queue || []).includes(m.id) || String(l.status || "").toLowerCase() === "unknown" ? "disabled" : ""}>Обновить</button>` : ""}
-            ${m.kind === "dataflow" ? `<button class="ibtn" data-dfdel="${esc(m.id)}" title="Удалить поток данных в Service">Удалить…</button>` : ""}</td></tr>`; }).join("")}</table>` : ""}
+            <button class="ibtn" data-itdel="${esc(m.id)}" data-pool="old:${esc(w)}" title="Удалить в Service">Удалить…</button></td></tr>`; }).join("")}</table>`,
+      `<button class="ibtn agrp-del" data-itdel="*" data-pool="old:${esc(w)}" title="Удалить старые этой рабочей области в Service — по отметкам">Удалить…</button>`)).join("")}
     ${cs.length ? `<h4 style="margin-top:14px">Подключения только старых моделей — ${cs.length}</h4>
       <table class="nt"><tr><th>Подключение</th><th>Сервер / файл</th><th>Кто использует</th></tr>
       ${cs.map(c => `<tr><td><b>${esc(c.name || "(без имени)")}</b><div class="muted">${esc(c.kind)}${c.type ? " · " + esc(c.type) : ""}</div></td>
@@ -2548,6 +2622,7 @@ const J = {
   pbi_linked: d => d.new ? `Power BI: при публикации будет создан новый отчёт в «${esc(d.workspace)}»` : `Привязан к отчёту в Power BI «${esc(d.workspace)}»`,
   pbi_unlinked: () => "Отвязан от Power BI Service",
   pbi_connection_deleted: d => `Удалено подключение Power BI «${esc(d.name || "без имени")}» — ${esc(d.kind || "")} ${esc(d.path || "")}`,
+  pbi_item_deleted: d => `Удалён${d.kind === "dataflow" ? " поток данных" : "а модель"} Power BI «${esc(d.name || "")}» — ${esc(d.workspace || "")}${d.owner ? ", владелец " + esc(d.owner) : ""}${d.last_ok ? ", последнее успешное " + esc(String(d.last_ok).slice(0, 10)) : ""}${(d.links || []).length ? "; снята привязка: " + esc(d.links.join(", ")) : ""}`,
   pbi_dataflow_deleted: d => `Удалён поток данных Power BI «${esc(d.name || "")}» — ${esc(d.workspace || "")}${d.owner ? ", владелец " + esc(d.owner) : ""}${d.last_ok ? ", последнее успешное " + esc(String(d.last_ok).slice(0, 10)) : ""}`
 };
 function repName(id) { return (S.reports.find(r => r.id === id) || {}).name || id || ""; }

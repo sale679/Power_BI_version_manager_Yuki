@@ -592,27 +592,31 @@ class QueueClaimTest(unittest.TestCase):
         self.assertNotIn("a", rm._RUNNING)
 
 
-class DeleteDataflowsTest(unittest.TestCase):
-    """Only old dataflows can be deleted by the button."""
+class DeleteItemsTest(unittest.TestCase):
+    """Delete buttons take only items of «Старые» / «Тест и без
+    расписания»."""
 
-    def test_refuses_not_old(self):
+    def test_rule(self):
         ago = OldItemsTest.ago
+        ok = {"last": {"status": "Completed"}, "last_ok": ago(1), "n": 3}
         data = {"models": [
             {"id": "live", "kind": "dataflow", "refreshable": True,
-             "read_by": [], "history": {"last": {"status": "Completed"},
-                                        "last_ok": ago(1), "n": 3}},
-            {"id": "model", "kind": "model", "refreshable": True,
-             "history": {"last": {"status": "Failed"},
-                         "last_ok": ago(400), "n": 3}}]}
-        saved = rm.inventory_data
-        rm.inventory_data = lambda: data
-        try:
-            for mid in ("live", "model", "nope"):
-                with self.assertRaises(rm.AppError) as cm:
-                    rm.act_pbi_delete_dataflows({"ids": [mid]})
-                self.assertEqual(cm.exception.code, "del_not_old")
-        finally:
-            rm.inventory_data = saved
+             "workspace": "Technical", "read_by": [], "history": ok},
+            {"id": "prod", "kind": "model", "refreshable": True,
+             "workspace": "Yuki BI", "history": ok,
+             "schedule": {"enabled": True}},
+            {"id": "test", "kind": "model", "refreshable": True,
+             "workspace": "Test", "history": ok},
+            {"id": "ondemand", "kind": "model", "refreshable": True,
+             "workspace": "Yuki E-com", "history": ok,
+             "schedule": {"enabled": False}}]}
+        by_id = {m["id"]: m for m in data["models"]}
+        for mid in ("live", "prod", "nope"):
+            with self.assertRaises(rm.AppError) as cm:
+                rm._deletable(data, by_id, [mid])
+            self.assertEqual(cm.exception.code, "del_not_aside")
+        got = rm._deletable(data, by_id, ["test", "ondemand"])
+        self.assertEqual([m["id"] for m in got], ["test", "ondemand"])
 
 
 class WatchRefreshTest(unittest.TestCase):

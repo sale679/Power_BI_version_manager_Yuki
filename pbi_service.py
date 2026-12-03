@@ -748,6 +748,12 @@ class Fabric:
                  for p in e.get("partitions") or [] if p.get("refreshTime")]
         return max(times) if times else None
 
+    def delete_dataset(self, ws: dict, item: str) -> None:
+        """Delete a semantic model; Service deletes the reports on it
+        too (Dataset.ReadWrite.All)."""
+        self._call("DELETE", f"{self._group(ws)}/datasets/{item}",
+                   audience="pbi")
+
     def delete_dataflow(self, ws: dict, item: str) -> None:
         """Delete a dataflow (needs Dataflow.ReadWrite.All)."""
         self._call("DELETE", f"{self._group(ws)}/dataflows/{item}",

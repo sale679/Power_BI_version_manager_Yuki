@@ -4110,43 +4110,110 @@ def act_pbi_delete_connections(body: dict) -> dict:
     return _job_start("delete", tasks, worker)
 
 
-def act_pbi_delete_dataflows(body: dict) -> dict:
-    """Delete old dataflows: {"ids": [...]}.
+def _deletable(data: dict, by_id: dict, ids: list) -> list:
+    """Items the delete buttons accept: on the tabs «Старые» or «Тест и
+    без расписания» (test workspace / refreshed on request)."""
+    old = old_ids(data)
+    out = []
+    for mid in ids:
+        m = by_id.get(mid)
+        if m is None or not (mid in old or set_aside(m)):
+            raise AppError("del_not_aside", item=(m or {}).get("name") or mid)
+        out.append(m)
+    return out
 
-    Only dataflows the last inventory counts as old (tab «Старые») are
-    accepted; every deletion goes to the journal.
+
+def _model_links(reg: dict, mid: str) -> list:
+    """Report copies of the program linked to a Service model."""
+    names = {r["id"]: r["name"] for r in reg["reports"]}
+    return [{"report": rid, "name": names.get(rid, rid), "env": env}
+            for rid, envs in reg["service"].items()
+            for env, e in (envs or {}).items()
+            if str((e or {}).get("model_id") or "").lower() == mid]
+
+
+def act_pbi_delete_preview(body: dict) -> dict:
+    """What deleting {"ids": [...]} would touch.
+
+    Models: Service deletes the reports on a model with it - reports of
+    the same name in its workspace (Report.Read.All, needed for the exact
+    list, is not asked) and links in this program. Dataflows: readers.
     """
+    ids = [str(x).lower() for x in body.get("ids") or []]
+    data = inventory_data() or {}
+    by_id = {m["id"]: m for m in data.get("models", [])}
+    items = _deletable(data, by_id, ids)
+    with LOCK:
+        reg = load_registry()
+    reports: dict = {}
+    out = []
+    for m in items:
+        row = {"id": m["id"], "name": m["name"], "kind": m["kind"],
+               "workspace": m["workspace"], "owner": m.get("owner") or ""}
+        if m["kind"] == "model":
+            ws = m["workspace_id"]
+            if ws not in reports and not m.get("personal"):
+                try:
+                    reports[ws] = [r.get("displayName") or "" for r in
+                                   FAB.items(ws, "Report")]
+                except pbi.PbiError as exc:
+                    log.info("reports of %s: %s", m["workspace"], exc)
+                    reports[ws] = None
+            names = reports.get(ws)
+            row["reports"] = (None if names is None else
+                              [n for n in names
+                               if _norm_name(n) == _norm_name(m["name"])])
+            row["links"] = _model_links(reg, m["id"])
+        else:
+            row["read_by"] = [by_id[r]["name"] + " · " + by_id[r]["workspace"]
+                              for r in m.get("read_by") or ()
+                              if r in by_id]
+        out.append(row)
+    return {"items": out}
+
+
+def act_pbi_delete_items(body: dict) -> dict:
+    """Delete models / dataflows from the tabs «Старые» and «Тест и без
+    расписания»: {"ids": [...]}. Every deletion goes to the journal;
+    links of this program to a deleted model are dropped."""
     ids = [str(x).lower() for x in body.get("ids") or []]
     if not ids:
         raise AppError("pbi_nothing")
     data = inventory_data() or {}
     by_id = {m["id"]: m for m in data.get("models", [])}
-    old = old_ids(data)
-    tasks = []
-    for mid in ids:
-        m = by_id.get(mid)
-        if m is None or m.get("kind") != "dataflow" or mid not in old:
-            raise AppError("del_not_old", item=(m or {}).get("name") or mid)
-        tasks.append({"kind": "delete", "model": mid, "name": m["name"],
-                      "path": m["workspace"]})
+    items = _deletable(data, by_id, ids)
+    tasks = [{"kind": "delete", "model": m["id"], "name": m["name"],
+              "path": m["workspace"]} for m in items]
     AUTH.token("pbi")
-    try:
-        AUTH.token("dataflow")
-    except pbi.PbiError as exc:
-        if exc.code in ("pbi_consent_required", "pbi_consent_settling"):
-            raise AppError("dataflow_consent") from None
-        raise
+    if any(m["kind"] == "dataflow" for m in items):
+        try:
+            AUTH.token("dataflow")
+        except pbi.PbiError as exc:
+            if exc.code in ("pbi_consent_required", "pbi_consent_settling"):
+                raise AppError("dataflow_consent") from None
+            raise
 
     def worker(task: dict, item: dict) -> dict:
         m = by_id[task["model"]]
-        FAB.delete_dataflow(_ws_of(m), m["id"])
+        if m["kind"] == "dataflow":
+            FAB.delete_dataflow(_ws_of(m), m["id"])
+        else:
+            FAB.delete_dataset(_ws_of(m), m["id"])
+        with _QUEUE_LOCK:
+            if m["id"] in REFRESH_QUEUE:
+                REFRESH_QUEUE.remove(m["id"])
+                _save_queue()
         last_ok = (m.get("history") or {}).get("last_ok") or ""
-        log.info("dataflow %s (%s) deleted", m["name"], m["workspace"])
+        log.info("%s %s (%s) deleted", m["kind"], m["name"], m["workspace"])
         with LOCK:
             reg = load_registry()
-            journal(reg, "pbi_dataflow_deleted", name=m["name"],
+            links = _model_links(reg, m["id"])
+            for ln in links:
+                reg["service"].get(ln["report"], {}).pop(ln["env"], None)
+            journal(reg, "pbi_item_deleted", kind=m["kind"], name=m["name"],
                     workspace=m["workspace"], owner=m.get("owner") or "",
-                    last_ok=last_ok)
+                    last_ok=last_ok,
+                    links=[f"{ln['name']} ({ln['env']})" for ln in links])
             save_registry(reg)
         with _INV_FILE_LOCK:
             inv = inventory_data()
@@ -4647,7 +4714,8 @@ ACTIONS = {
     "pbi_set_password": act_pbi_set_password,
     "pbi_set_model": act_pbi_set_model,
     "pbi_delete_connections": act_pbi_delete_connections,
-    "pbi_delete_dataflows": act_pbi_delete_dataflows,
+    "pbi_delete_preview": act_pbi_delete_preview,
+    "pbi_delete_items": act_pbi_delete_items,
     "pbi_inventory": act_pbi_inventory,
     "pbi_inventory_get": act_pbi_inventory_get,
     "pbi_login": act_pbi_login,
