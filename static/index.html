@@ -1157,7 +1157,8 @@ function modelState(m) {
   if (!last) return ["s-wait", "обновлений нет", ""];
   const st = String(last.status || "").toLowerCase();
   if (st === "unknown" || st === "inprogress" || st === "notstarted") return ["s-run", "идёт обновление", `с ${shortDT(last.start)}`];
-  if (st === "failed" || st === "error" || st === "cancelled") return ["s-bad", "ошибка", last.error || ""];
+  if (st === "cancelled") return ["s-warn", "отменено", "обновление отменили — данные остались с прошлого успешного"];
+  if (st === "failed" || st === "error") return ["s-bad", "ошибка", last.error || ""];
   if (st === "disabled") return ["s-warn", "обновление отключено", "Service отключил обновление (обычно после нескольких ошибок подряд) — включить в настройках модели"];
   const sch = m.schedule;
   if (sch && sch.enabled && hoursAgo(last.end) > 26) return ["s-warn", "давно не обновлялась", ""];
@@ -1226,7 +1227,7 @@ function connTab(d) {
 }
 
 function modelsTab(d) {
-  const ms = d.models.filter(m => !isOld(m) && connMatch(m.name, m.workspace, m.report, ...m.sources.map(s => s.path))
+  const ms = d.models.filter(m => !aside(m) && connMatch(m.name, m.workspace, m.report, ...m.sources.map(s => s.path))
     && (!CONN.kind || (fixFor(m) || {}).kind === CONN.kind)).map(m => {
     const [cls, txt, det] = modelState(m);
     return { m, cls, txt, det, bad: cls === "s-bad" || cls === "s-warn" };
@@ -1250,6 +1251,7 @@ function modelsTab(d) {
       <input type="search" id="cnQ" placeholder="Поиск: модель, рабочая область, источник" value="${esc(CONN.q)}" style="flex:1;min-width:200px">
       ${CONN.q || CONN.kind ? `<button class="btn sm" id="cnReset">✕ показать все</button>` : ""}
       <label class="check"><input type="checkbox" id="cnBad" ${CONN.onlyBad ? "checked" : ""}> только проблемные (${nbad})</label></div>
+    ${(() => { const n = d.models.filter(m => !isOld(m) && aside(m)).length; return n ? `<p class="muted" style="margin:-4px 0 10px">Тестовые и «по запросу» (${n}) здесь не показываются — они на вкладке «Тест и без расписания».</p>` : ""; })()}
     ${d.models.length ? `<table class="nt"><tr><th>Модель</th><th>Состояние и что сделать</th><th>Обновление · расписание</th><th>Источники</th></tr>${rows || `<tr><td colspan="4" class="muted">ничего не найдено</td></tr>`}</table>`
       : `<div class="alert">${d.signed_in ? "Модели не получены — см. ошибки выше." : "Список моделей появится после входа в Power BI. Ниже — что видно по журналу шлюза."}</div>`}
     ${hidden.length ? `<h4>${d.models.length ? "Модели вне ваших рабочих областей" : "Модели по журналу шлюза"} (${hidden.length})</h4>
@@ -1338,14 +1340,14 @@ async function loadUsage(force) {
 function connCounts(d) {
   const fix = d.models.filter(m => !aside(m) && fixFor(m)).length + d.connections.filter(c => c.status === "unused").length;
   const prob = d.models.filter(m => !aside(m) && ["s-bad", "s-warn"].includes(modelState(m)[0])).length;
-  const nAside = d.models.filter(m => !isOld(m) && m.refreshable !== false && (m.history || {}).last && (testWs(m) || onDemand(m))).length;
+  const nAside = d.models.filter(m => !isOld(m) && (testWs(m) || onDemand(m))).length;
   const nOld = (CONN.old ? CONN.old.size : 0) + d.connections.filter(oldConn).length;
   return {
     fix: fix ? [fix, true] : null,
     queue: (CONN.queue || []).length + (CONN.running || []).length ? [(CONN.running || []).length + "/" + (CONN.queue || []).length, false] : null,
     aside: nAside ? [nAside, false] : null,
     old: nOld ? [nOld, false] : null,
-    models: [d.models.filter(m => !isOld(m)).length + (d.hidden_models || []).length, false, prob],
+    models: [d.models.filter(m => !aside(m)).length + (d.hidden_models || []).length, false, prob],
     conns: [d.connections.filter(c => !oldConn(c)).length, false],
     usage: USAGE.data ? [USAGE.data.reports.length, false] : null
   };
@@ -1468,6 +1470,8 @@ function fixFor(m) {
     if (cls === "s-warn") return { kind: "stale", title: "давно не обновлялась", hint: "Расписание включено, но обновления больше суток не было. Запустите вручную и проверьте расписание.", refresh: true, link: settings };
     return null;
   }
+  if (st === "cancelled")
+    return { kind: "cancelled", title: "обновление отменили", hint: "Его отменили вручную (или «пауза» в очереди). Это не поломка: данные остались с прошлого успешного обновления — запустите заново, когда нужно.", refresh: true, link: settings };
   if (/CredentialsNotSpecified|NoCredential/i.test(code + " " + err)) {
     const srcs = (m.sources || []).map(x => x.path).filter(Boolean);
     return { kind: "nocred", title: "учётные данные источника не заданы", hint: `Обычно так бывает после «Взять на себя» или нового источника: Power BI не переносит сохранённые входы. Настройки модели → «Учетные данные источника данных» → у каждого источника «Изменить учетные данные» и войдите${srcs.length ? " (" + srcs.join(", ") + ")" : ""}.` + ((m.sources || []).some(x => connById(x.connection_id).type === "OnPremisesGatewayPersonal") ? " Источники идут через личный шлюз — его компьютер должен быть включён; надёжнее привязать модель к шлюзу YK-10 («Подключения шлюза и облака»)." : ""), link: settings, refresh: true };
@@ -1496,7 +1500,7 @@ function fixFor(m) {
 }
 
 function connById(id) { return ((CONN.data || {}).connections || []).find(c => c.id === id) || {}; }
-const FIX_ORDER = ["cred", "cred2", "nocred", "dataflow", "oauth", "restore", "timeout", "dflow", "disabled", "data", "memory", "stale", "other", "usage"];
+const FIX_ORDER = ["cred", "cred2", "nocred", "dataflow", "oauth", "restore", "timeout", "dflow", "disabled", "data", "memory", "stale", "cancelled", "other", "usage"];
 const CONNS_URL = "https://app.powerbi.com/groups/me/gateways";
 
 function fixButtons(m, f) {
@@ -1687,8 +1691,8 @@ function asideList(list) {
 }
 
 function asideTab(d) {
-  const test = d.models.filter(m => !isOld(m) && testWs(m) && m.refreshable !== false && (m.history || {}).last);
-  const od = d.models.filter(m => !isOld(m) && !testWs(m) && onDemand(m) && m.refreshable !== false && (m.history || {}).last);
+  const test = d.models.filter(m => !isOld(m) && testWs(m));
+  const od = d.models.filter(m => !isOld(m) && !testWs(m) && onDemand(m));
   if (!test.length && !od.length) return "";
   const nbad = l => l.filter(m => modelState(m)[0] === "s-bad").length;
   const sec = (title, list, hint) => list.length ? `<h4 style="margin-top:14px">${title} — ${list.length}${nbad(list) ? `, не обновилось ${nbad(list)}` : ""}</h4>
