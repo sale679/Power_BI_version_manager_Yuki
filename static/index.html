@@ -332,6 +332,10 @@ td.cpath { font-family: Consolas, monospace; font-size: 12px; word-break: break-
 .fixrow { display: flex; gap: 12px; align-items: flex-start; padding: 8px 0; border-top: 1px solid var(--line); }
 .fixrow:first-of-type { border-top: 0; }
 .fixbtns { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+.qbox { border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; margin: 0 0 14px; background: var(--panel-2); }
+.qhead { font-size: 13px; margin-bottom: 6px; display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; }
+.qrow { display: flex; gap: 8px; align-items: center; padding: 5px 0; border-top: 1px solid var(--line); font-size: 13px; }
+.qn { width: 22px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
 .oacard { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-top: 10px; background: var(--panel-2); }
 .oahead { font-size: 13.5px; margin-bottom: 4px; }
 .oasteps { margin: 8px 0 8px 18px; padding: 0; font-size: 13px; line-height: 1.55; }
@@ -1098,6 +1102,8 @@ function hoursAgo(iso) { return iso ? (Date.now() - new Date(iso).getTime()) / 3
 
 /* Refresh state of a model: [css, text, detail]. */
 function modelState(m) {
+  const qpos = (CONN.queue || []).indexOf(m.id);
+  if (qpos >= 0) return ["s-wait", `в очереди: ${qpos + 1}`, CONN.window ? "ждёт конца окна restore Yuki-BI" : "обновления идут по одному, чтобы не грузить шлюз и YK-11"];
   const h = m.history || {}, last = h.last;
   if (m.kind === "model" && !m.refreshable) return ["s-wait", "не обновляется", "DirectQuery / live или нет данных для обновления"];
   if (!last) return ["s-wait", "обновлений нет", ""];
@@ -1208,6 +1214,23 @@ function modelsTab(d) {
         <td class="cpath">${esc((h.sources || []).join(" | "))}</td></tr>`).join("")}</table>` : ""}`;
 }
 
+/* The refresh queue: what runs now, what waits - in an order you set. */
+function queueBox(d) {
+  const q = CONN.queue || [], run = CONN.running || [];
+  if (!q.length && !run.length) return "";
+  const byId = new Map(d.models.map(m => [m.id, m]));
+  const label = id => { const m = byId.get(id); return m ? `<b>${esc(m.name)}</b> <span class="muted">${esc(m.workspace)}</span>` : esc(id); };
+  return `<div class="qbox"><div class="qhead"><b>Очередь обновлений</b> — идёт ${run.length}, ждут ${q.length}.
+      <span class="muted">${CONN.window ? "Сейчас окно restore Yuki-BI — следующие начнутся после него." : "Следующее начнётся, когда закончится текущее."}</span>
+      ${q.length ? `<button class="link" id="cnQClear">очистить</button>` : ""}</div>
+    ${run.map(id => `<div class="qrow"><span class="st s-run">идёт</span><span class="grow">${label(id)}</span></div>`).join("")}
+    ${q.map((id, i) => `<div class="qrow"><span class="qn">${i + 1}</span><span class="grow">${label(id)}</span>
+      <button class="ibtn" data-qmv="first" data-qid="${esc(id)}" title="Обновить первым" ${i === 0 ? "disabled" : ""}>⤒ первым</button>
+      <button class="ibtn" data-qmv="up" data-qid="${esc(id)}" title="Выше" ${i === 0 ? "disabled" : ""}>↑</button>
+      <button class="ibtn" data-qmv="down" data-qid="${esc(id)}" title="Ниже" ${i === q.length - 1 ? "disabled" : ""}>↓</button>
+      <button class="ibtn" data-qmv="remove" data-qid="${esc(id)}" title="Убрать из очереди">✕</button></div>`).join("")}</div>`;
+}
+
 function drawConns() {
   const d = CONN.data, st = CONN.state || {}, running = st.status === "running";
   const body = $("#cnBody");
@@ -1225,6 +1248,7 @@ function drawConns() {
         Программа только читает — удалять подключения нужно в Service:
         <a href="https://app.powerbi.com/groups/me/gateways" target="_blank" rel="noopener">Управление подключениями и шлюзами</a>.</p>
       ${(d.errors || []).length ? `<div class="result err">${d.errors.map(e => esc(invErr(e))).join("<br>")}</div>` : ""}
+      ${queueBox(d)}
       <div class="tabs">
         <button class="chip-filter ${CONN.tab === "conns" ? "on" : ""}" data-cntab="conns">Подключения (${d.connections.length}${nUn ? `, не используется ${nUn}` : ""})</button>
         <button class="chip-filter ${CONN.tab === "models" ? "on" : ""}" data-cntab="models">Обновления моделей (${d.models.length + (d.hidden_models || []).length}${nBad ? `, проблемных ${nBad}` : ""})</button>
@@ -1239,6 +1263,10 @@ function drawConns() {
   document.querySelectorAll("[data-cntab]").forEach(b => b.onclick = () => { CONN.tab = b.dataset.cntab; CONN.onlyBad = false; CONN.kind = ""; drawConns(); });
   document.querySelectorAll("[data-cnref]").forEach(b => b.onclick = () => { b.disabled = true; refreshModels([b.dataset.cnref]); });
   document.querySelectorAll("[data-cnrefall]").forEach(b => b.onclick = () => { b.disabled = true; refreshModels(b.dataset.cnrefall.split(",")); });
+  document.querySelectorAll("[data-qmv]").forEach(b => b.onclick = async () => {
+    try { CONN.queue = (await api("pbi_queue_move", { id: b.dataset.qid, action: b.dataset.qmv })).queue; drawConns(); } catch (e) { toast(errText(e), true); }
+  });
+  if ($("#cnQClear")) $("#cnQClear").onclick = async () => { await api("pbi_queue_clear", {}); connPoll(); };
   if ($("#cnReset")) $("#cnReset").onclick = () => { CONN.q = ""; CONN.kind = ""; CONN.onlyBad = false; drawConns(); };
   document.querySelectorAll("[data-cnshow]").forEach(b => b.onclick = () => { CONN.tab = "models"; CONN.kind = b.dataset.cnshow; CONN.q = ""; drawConns(); });
   document.querySelectorAll("[data-cndel]").forEach(b => b.onclick = () => { clearTimeout(CONN.timer); delModal(b.dataset.cndel === "1" ? null : new Set([b.dataset.cndel])); });
@@ -1254,10 +1282,10 @@ async function connPoll() {
   clearTimeout(CONN.timer);
   try {
     const r = await api("pbi_inventory_get", {});
-    CONN.data = r.data; CONN.state = r.state;
+    CONN.data = r.data; CONN.state = r.state; CONN.queue = r.queue || []; CONN.running = r.running || []; CONN.window = r.window;
   } catch (e) { return toast(errText(e), true); }
   drawConns();
-  const refreshing = CONN.data && CONN.data.models.some(m => String(((m.history || {}).last || {}).status || "").toLowerCase() === "unknown");
+  const refreshing = (CONN.queue || []).length || (CONN.data && CONN.data.models.some(m => String(((m.history || {}).last || {}).status || "").toLowerCase() === "unknown"));
   if ((CONN.state.status === "running" || refreshing) && $("#cnBody")) CONN.timer = setTimeout(connPoll, CONN.state.status === "running" ? 2000 : 15000);
   else if (CONN.state.status === "error" && CONN.state.error) toast(errText(CONN.state.error), true);
 }
@@ -1318,7 +1346,7 @@ const CONNS_URL = "https://app.powerbi.com/groups/me/gateways";
 
 function fixButtons(m, f) {
   if (!f) return "";
-  const busy = String(((m.history || {}).last || {}).status || "").toLowerCase() === "unknown";
+  const busy = String(((m.history || {}).last || {}).status || "").toLowerCase() === "unknown" || (CONN.queue || []).includes(m.id);
   return `<div class="fixbtns">
     ${f.pwd ? `<button class="btn sm primary" data-cnpwd="1">Сменить пароль…</button>` : ""}
     ${f.refresh && m.refreshable !== false ? `<button class="btn sm" data-cnref="${esc(m.id)}" ${busy ? "disabled" : ""}>${busy ? "обновляется…" : "Обновить"}</button>` : ""}
@@ -1465,13 +1493,10 @@ function fixPanel(d) {
 }
 
 async function refreshModels(ids) {
-  const n = S.nightly ? restoreWindow(S.nightly) : null;
-  if (n && n.inWindow && !await confirmBox("Сейчас окно restore Yuki-BI",
-    `База восстанавливается до <b>${hhmm(n.end)}</b> — обновление, читающее Yuki-BI, может оборваться. Всё равно запустить?`, "Запустить")) return;
   try {
     const r = await api("pbi_refresh", { ids });
-    if (r.failed.length) toast(`Не запустилось: ${r.failed.map(f => (f.name || f.id) + " — " + errText(f.error)).join("; ")}`, true);
-    else toast(`Обновление запущено: ${r.started.length}`);
+    CONN.queue = r.queue;
+    toast(r.queued.length ? `В очереди на обновление: ${r.queue.length} — по одному${r.window ? ", после окна restore" : ""}` : "Уже в очереди или обновляется");
   } catch (e) { toast(errText(e), true); }
   await connPoll();
 }

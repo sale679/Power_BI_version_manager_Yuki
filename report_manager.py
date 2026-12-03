@@ -254,6 +254,8 @@ def validate_config(cfg: dict) -> dict:
         "inventory_minutes": cfg.get("inventory_minutes",
                                      CONFIG.get("inventory_minutes", 30)),
         "telegram": cfg.get("telegram", CONFIG.get("telegram") or {}),
+        "refresh_parallel": cfg.get("refresh_parallel",
+                                    CONFIG.get("refresh_parallel", 1)),
         "autolink_by": cfg.get("autolink_by", CONFIG.get("autolink_by"))
         or "pbip",
     }
@@ -3351,7 +3353,12 @@ def _inventory_payload() -> dict:
             data = load_json(INVENTORY_FILE)
         except (OSError, ValueError):
             data = None
-    return {"state": state, "data": data, "auth": AUTH.status()}
+    with _QUEUE_LOCK:
+        queue = list(REFRESH_QUEUE)
+    return {"state": state, "data": data, "auth": AUTH.status(),
+            "queue": queue, "running": sorted(_RUNNING),
+            "window": _in_restore_window(),
+            "parallel": max(1, int(CONFIG.get("refresh_parallel") or 1))}
 
 
 def act_pbi_inventory(body: dict) -> dict:
@@ -3453,6 +3460,7 @@ def _watch_refresh(m: dict) -> None:
     if key in _WATCHED:
         return
     _WATCHED.add(key)
+    _RUNNING.add(key)
     try:
         deadline = time.time() + 4 * 3600
         time.sleep(20)
@@ -3474,16 +3482,105 @@ def _watch_refresh(m: dict) -> None:
             time.sleep(30)
     finally:
         _WATCHED.discard(key)
+        _RUNNING.discard(key)
+        _QUEUE_WAKE.set()
 
 
 def _start_refresh(m: dict) -> None:
     FAB.refresh_item(_ws_of(m), m["kind"], m["id"])
+    _RUNNING.add(m["id"])
     hist = dict(m.get("history") or {})
     hist["last"] = {"status": "Unknown", "start": now_iso(), "end": None,
                     "type": "ViaApi", "error": "", "error_code": "",
                     "error_path": ""}
     _update_inventory_model(m["id"], history=hist)
     threading.Thread(target=_watch_refresh, args=(m,), daemon=True).start()
+
+
+# Refreshes are queued and started one by one (all at once load the
+# gateway and YK-11 too much): at most "refresh_parallel" (1) running,
+# none started inside a Yuki-BI restore window.
+REFRESH_QUEUE: list[str] = []
+_QUEUE_LOCK = threading.Lock()
+_QUEUE_WAKE = threading.Event()
+_RUNNING: set = set()
+
+
+def _in_restore_window() -> bool:
+    cfg = nightly_cfg()
+    now = datetime.now()
+    half = cfg["window_minutes"]
+    for h in cfg["restore_hours"]:
+        center = now.replace(hour=h % 24, minute=0, second=0, microsecond=0)
+        if abs((now - center).total_seconds()) <= half * 60:
+            return True
+    return False
+
+
+def _queue_worker() -> None:
+    while True:
+        _QUEUE_WAKE.wait(15)
+        _QUEUE_WAKE.clear()
+        try:
+            parallel = max(1, int(CONFIG.get("refresh_parallel") or 1))
+            while True:
+                with _QUEUE_LOCK:
+                    if not REFRESH_QUEUE or len(_RUNNING) >= parallel \
+                            or _in_restore_window():
+                        break
+                    mid = REFRESH_QUEUE.pop(0)
+                m = {x["id"]: x for x in
+                     (inventory_data() or {}).get("models", [])}.get(mid)
+                if m is None:
+                    continue
+                try:
+                    _start_refresh(m)
+                except (AppError, pbi.PbiError) as exc:
+                    log.warning("queued refresh of %s: %s", m["name"], exc)
+                    hist = dict(m.get("history") or {})
+                    hist["queue_error"] = _perr(exc)
+                    _update_inventory_model(mid, history=hist)
+        except Exception:  # noqa: BLE001 - the queue keeps going
+            log.exception("refresh queue")
+
+
+def enqueue_refresh(ids: list[str]) -> list[str]:
+    """Add models to the refresh queue; returns the ones added."""
+    added = []
+    with _QUEUE_LOCK:
+        for mid in ids:
+            if mid not in REFRESH_QUEUE and mid not in _RUNNING:
+                REFRESH_QUEUE.append(mid)
+                added.append(mid)
+    _QUEUE_WAKE.set()
+    return added
+
+
+def act_pbi_queue_move(body: dict) -> dict:
+    """Change the order of the queue: {"id", "action": first / up / down /
+    remove}."""
+    mid = str(body.get("id") or "").lower()
+    action = str(body.get("action") or "")
+    with _QUEUE_LOCK:
+        if mid in REFRESH_QUEUE:
+            i = REFRESH_QUEUE.index(mid)
+            REFRESH_QUEUE.pop(i)
+            if action == "first":
+                REFRESH_QUEUE.insert(0, mid)
+            elif action == "up":
+                REFRESH_QUEUE.insert(max(0, i - 1), mid)
+            elif action == "down":
+                REFRESH_QUEUE.insert(i + 1, mid)
+            elif action != "remove":
+                REFRESH_QUEUE.insert(i, mid)
+        queue = list(REFRESH_QUEUE)
+    return {"queue": queue}
+
+
+def act_pbi_queue_clear(body: dict) -> dict:
+    with _QUEUE_LOCK:
+        REFRESH_QUEUE.clear()
+    return {}
 
 
 def act_pbi_refresh(body: dict) -> dict:
@@ -3493,20 +3590,13 @@ def act_pbi_refresh(body: dict) -> dict:
     ids = [str(x).lower() for x in body.get("ids") or []]
     if not ids:
         raise AppError("pbi_nothing")
-    started, failed = [], []
-    for mid in ids:
-        m = by_id.get(mid)
-        if m is None:
-            failed.append({"id": mid, "error": {"code": "pbi_job_not_found",
-                                                "params": {}}})
-            continue
-        try:
-            _start_refresh(m)
-            started.append(mid)
-        except (AppError, pbi.PbiError) as exc:
-            failed.append({"id": mid, "name": m["name"],
-                           "error": _perr(exc)})
-    return {"started": started, "failed": failed}
+    known = [mid for mid in ids if mid in by_id]
+    AUTH.token("pbi")
+    added = enqueue_refresh(known)
+    with _QUEUE_LOCK:
+        queue = list(REFRESH_QUEUE)
+    return {"queued": added, "queue": queue, "running": sorted(_RUNNING),
+            "window": _in_restore_window()}
 
 
 def act_pbi_set_password(body: dict) -> dict:
@@ -3552,10 +3642,8 @@ def act_pbi_set_password(body: dict) -> dict:
         if task["kind"] == "refresh":
             if state["password_failed"]:
                 raise AppError("pwd_refresh_skipped")
-            m = {x["id"]: x for x in
-                 (inventory_data() or {}).get("models", [])}[task["model"]]
-            _start_refresh(m)
-            return {}
+            enqueue_refresh([task["model"]])
+            return {"queued": True}
         c = conns[task["connection"]]
         try:
             gid = c["gateway_id"]
@@ -3783,6 +3871,29 @@ def _tg_credentials() -> tuple[str, str]:
     return vals["TELEGRAM_TOKEN"], vals["TELEGRAM_CHAT_ID"]
 
 
+def _tg_ssl():
+    """TLS context for api.telegram.org.
+
+    On this network the default Windows/OpenSSL check fails ("self-signed
+    certificate in chain"); the certifi bundle works (ALERTS uses it).
+    Order: "ca_file" in config, certifi module, certifi of the project
+    .venv, the default.
+    """
+    import ssl
+    cands = [str((CONFIG.get("telegram") or {}).get("ca_file") or "")]
+    try:
+        import certifi
+        cands.append(certifi.where())
+    except ImportError:
+        pass
+    cands.append(str(APP_DIR.parents[1] / ".venv" / "Lib" / "site-packages"
+                     / "certifi" / "cacert.pem"))
+    for path in cands:
+        if path and Path(path).is_file():
+            return ssl.create_default_context(cafile=path)
+    return ssl.create_default_context()
+
+
 def send_telegram(text: str) -> None:
     import urllib.parse
     import urllib.request
@@ -3795,18 +3906,24 @@ def send_telegram(text: str) -> None:
             cur = ""
         cur = f"{cur}\n\n{block}" if cur else block
     chunks.append(cur)
+    ctx = _tg_ssl()
     for chunk in chunks:
         data = urllib.parse.urlencode({
             "chat_id": chat, "text": chunk[:4096],
             "disable_web_page_preview": "true"}).encode()
         try:
             with urllib.request.urlopen(urllib.request.Request(url, data),
-                                        timeout=20) as resp:
+                                        timeout=20, context=ctx) as resp:
                 if resp.status != 200:
                     raise AppError("tg_failed", detail=f"HTTP {resp.status}")
         except OSError as exc:
             # The token is part of the URL: never put the URL in errors.
-            raise AppError("tg_failed", detail=type(exc).__name__) from None
+            reason = getattr(exc, "reason", exc)
+            detail = f"{type(exc).__name__}: {reason}"
+            if token in detail:
+                detail = type(exc).__name__
+            log.warning("telegram: %s", detail)
+            raise AppError("tg_failed", detail=detail[:300]) from None
 
 
 def _fail_text(m: dict) -> tuple[str, str]:
@@ -3926,6 +4043,8 @@ def act_tg_test(body: dict) -> dict:
 ACTIONS = {
     "tg_test": act_tg_test,
     "pbi_refresh": act_pbi_refresh,
+    "pbi_queue_clear": act_pbi_queue_clear,
+    "pbi_queue_move": act_pbi_queue_move,
     "pbi_set_password": act_pbi_set_password,
     "pbi_set_model": act_pbi_set_model,
     "pbi_delete_connections": act_pbi_delete_connections,
@@ -4079,6 +4198,7 @@ def main() -> None:
     # before the page asks for it (after the one-time hash migration).
     threading.Thread(target=_warm_up, daemon=True).start()
     threading.Thread(target=_inventory_timer, daemon=True).start()
+    threading.Thread(target=_queue_worker, daemon=True).start()
     log.info("started %s on %s", __version__, url)
     if "--no-browser" not in sys.argv:
         webbrowser.open(url)
