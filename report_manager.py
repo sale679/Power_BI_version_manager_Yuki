@@ -253,6 +253,7 @@ def validate_config(cfg: dict) -> dict:
                                 CONFIG.get("gateway_logs") or {}),
         "inventory_minutes": cfg.get("inventory_minutes",
                                      CONFIG.get("inventory_minutes", 30)),
+        "telegram": cfg.get("telegram", CONFIG.get("telegram") or {}),
         "autolink_by": cfg.get("autolink_by", CONFIG.get("autolink_by"))
         or "pbip",
     }
@@ -3325,6 +3326,7 @@ def _inventory_scan() -> None:
     _build_inventory(out, conns, models, ws_names, logs)
     with _INV_FILE_LOCK:
         write_json(INVENTORY_FILE, out)
+    _notify_safe()
 
 
 def _inventory_run() -> None:
@@ -3467,6 +3469,7 @@ def _watch_refresh(m: dict) -> None:
                 _update_inventory_model(key, history=hist)
                 log.info("refresh of %s ended: %s", m["name"],
                          last.get("status"))
+                _notify_safe()
                 return
             time.sleep(30)
     finally:
@@ -3715,6 +3718,9 @@ def _inventory_timer() -> None:
     time.sleep(70)
     while True:
         minutes = int(CONFIG.get("inventory_minutes") or 30)
+        # Mornings (refreshes by schedule, alerts until 10:00): 15 min.
+        if minutes > 15 and datetime.now().hour < _until_time()[0] + 1:
+            minutes = 15
         try:
             age = time.time() - INVENTORY_FILE.stat().st_mtime
         except OSError:
@@ -3732,7 +3738,193 @@ def _inventory_timer() -> None:
         time.sleep(60)
 
 
+# ------------------------------------------- Telegram: failed refreshes
+#
+# After every reading of the inventory (and when a followed refresh
+# ends): models of production workspaces whose last refresh failed get
+# one message each - only for failures before "refresh_until" (10:00) of
+# today. The bot is the one of the nightly tables / ALERTS: token and
+# chat from the same .env files.
+
+NOTIFY_STATE = APP_DIR / "pbi_notify_state.json"
+TELEGRAM_LIMIT = 3900
+_NOTIFY_LOCK = threading.Lock()
+
+
+def _tg_cfg() -> dict:
+    cfg = CONFIG.get("telegram") or {}
+    root = APP_DIR.parents[1]
+    files = cfg.get("env_files") or [
+        str(root / "ALERTS" / ".env"),
+        str(root / "updating_tables" / ".env"),
+        str(root / "PLAN" / "Python" / ".env")]
+    return {"enabled": cfg.get("refresh_alerts", True) is not False,
+            "until": str(cfg.get("refresh_until") or "10:00"),
+            "env_files": files}
+
+
+def _tg_credentials() -> tuple[str, str]:
+    """TELEGRAM_TOKEN / TELEGRAM_CHAT_ID: environment, then the .env
+    files in order (the first one that has a value wins)."""
+    vals = {k: os.environ.get(k, "") for k in ("TELEGRAM_TOKEN",
+                                                 "TELEGRAM_CHAT_ID")}
+    for path in _tg_cfg()["env_files"]:
+        try:
+            lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            key, sep, val = line.partition("=")
+            key = key.strip()
+            if sep and key in vals and not vals[key]:
+                vals[key] = val.strip().strip('"').strip("'")
+    if not vals["TELEGRAM_TOKEN"] or not vals["TELEGRAM_CHAT_ID"]:
+        raise AppError("tg_not_configured")
+    return vals["TELEGRAM_TOKEN"], vals["TELEGRAM_CHAT_ID"]
+
+
+def send_telegram(text: str) -> None:
+    import urllib.parse
+    import urllib.request
+    token, chat = _tg_credentials()
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    chunks, cur = [], ""
+    for block in text.split("\n\n"):
+        if cur and len(cur) + len(block) + 2 > TELEGRAM_LIMIT:
+            chunks.append(cur)
+            cur = ""
+        cur = f"{cur}\n\n{block}" if cur else block
+    chunks.append(cur)
+    for chunk in chunks:
+        data = urllib.parse.urlencode({
+            "chat_id": chat, "text": chunk[:4096],
+            "disable_web_page_preview": "true"}).encode()
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data),
+                                        timeout=20) as resp:
+                if resp.status != 200:
+                    raise AppError("tg_failed", detail=f"HTTP {resp.status}")
+        except OSError as exc:
+            # The token is part of the URL: never put the URL in errors.
+            raise AppError("tg_failed", detail=type(exc).__name__) from None
+
+
+def _fail_text(m: dict) -> tuple[str, str]:
+    """Short cause and what to do for a failed refresh (as in the UI)."""
+    last = (m.get("history") or {}).get("last") or {}
+    err = str(last.get("error") or "")
+    code = str(last.get("error_code") or "")
+    if code == CRED_ERROR or re.search(r"учетные данные|credential", err,
+                                       re.I):
+        return ("неверный логин / пароль подключения",
+                "Подключения → «Сменить пароль…»")
+    if re.search(r"clusterdetails|PowerPlatformDataflows", err):
+        return ("истёк вход OAuth к потокам данных",
+                "Управление подключениями → подключение потоков данных → "
+                "«Изменить» → «Войти»")
+    if re.search(r"OAuth|AADSTS", code + " " + err):
+        return ("истёк вход OAuth",
+                "настройки модели → «Учетные данные источника данных» → "
+                "«Войти»")
+    if re.search(r"kill state|transport-level|severe error", err, re.I):
+        return ("обновление попало на окно restore Yuki-BI",
+                "обновить ещё раз вне окна")
+    if re.search(r"timeout|time-out", err, re.I):
+        return ("истекло время SQL-запроса", "обновить ещё раз")
+    if re.search(r"duplicate value", err, re.I):
+        return ("дубли в данных", "найти повтор в источнике")
+    if re.search(r"memory|Resource Governing", err, re.I):
+        return ("не хватило памяти", "уменьшить модель")
+    if m.get("kind") == "dataflow" and not err:
+        return ("поток данных не обновился",
+                "причина — в журнале обновлений потока")
+    return ("ошибка обновления", err[:200] or "см. журнал обновлений")
+
+
+def _until_time() -> tuple[int, int]:
+    try:
+        h, mnt = _tg_cfg()["until"].split(":")
+        return int(h), int(mnt)
+    except ValueError:
+        return 10, 0
+
+
+def notify_refresh_failures(data: Optional[dict]) -> int:
+    """Send new refresh failures of today before 10:00; returns count."""
+    tg = _tg_cfg()
+    if not data or not tg["enabled"]:
+        return 0
+    uh, um = _until_time()
+    now = datetime.now()
+    # Only in the morning: until 10:00 plus one scan of grace.
+    late = now.hour * 60 + now.minute >= uh * 60 + um + 30
+    with _NOTIFY_LOCK:
+        # First run: remember the failures there are, send nothing.
+        first = not NOTIFY_STATE.exists()
+        try:
+            state = load_json(NOTIFY_STATE)
+        except (OSError, ValueError):
+            state = {}
+        new, keys = [], {}
+        for m in data.get("models", []):
+            last = (m.get("history") or {}).get("last") or {}
+            if str(last.get("status", "")).lower() not in ("failed",
+                                                            "error"):
+                continue
+            if re.search(r"usage metrics", m.get("name", ""), re.I) \
+                    or m.get("personal") \
+                    or NOT_PROD_WS.search(m.get("workspace", "")):
+                continue
+            when = _utc(last.get("end") or last.get("start") or "")
+            if when is None:
+                continue
+            key = when.isoformat()
+            if state.get(m["id"]) == key:
+                continue
+            local = when.astimezone().replace(tzinfo=None)
+            if first or late or local.date() != now.date() \
+                    or (local.hour, local.minute) >= (uh, um):
+                # Not this morning: remember, never send.
+                keys[m["id"]] = key
+                continue
+            new.append((local, m))
+            keys[m["id"]] = key
+        if new:
+            new.sort(key=lambda x: x[0])
+            parts = [f"⚠ Power BI: {len(new)} "
+                     f"{'отчёт не обновился' if len(new) == 1 else 'отчёта не обновились' if len(new) < 5 else 'отчётов не обновились'}"]
+            for local, m in new:
+                cause, todo = _fail_text(m)
+                parts.append(
+                    f"«{m['name']}» ({m['workspace']}) — {local:%H:%M}\n"
+                    f"Причина: {cause}\nЧто сделать: {todo}")
+            parts.append("Подробности и «Обновить» — программа «Версии "
+                         "отчётов» → «Подключения».")
+            send_telegram("\n\n".join(parts))
+            log.info("telegram: %d failed refresh(es) sent", len(new))
+        if keys or first:
+            state.update(keys)
+            write_json(NOTIFY_STATE, state)
+        return len(new)
+
+
+def _notify_safe() -> None:
+    try:
+        notify_refresh_failures(inventory_data())
+    except Exception as exc:  # noqa: BLE001 - retried after the next scan
+        log.warning("telegram notify: %s", exc)
+
+
+def act_tg_test(body: dict) -> dict:
+    """Send a test message to the bot chat."""
+    uh, um = _until_time()
+    send_telegram("✅ «Версии отчётов»: уведомления о необновившихся "
+                  f"отчётах Power BI подключены (ошибки до {uh:02d}:{um:02d}).")
+    return {}
+
+
 ACTIONS = {
+    "tg_test": act_tg_test,
     "pbi_refresh": act_pbi_refresh,
     "pbi_set_password": act_pbi_set_password,
     "pbi_set_model": act_pbi_set_model,

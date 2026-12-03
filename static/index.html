@@ -538,6 +538,8 @@ const ERR = {
   bad_env: p => `Неизвестная среда ${p.env || ""}.`,
   pbi_model_linked: "Отчёт привязан для публикации — модель берётся из этой привязки («Привязать…» в ячейке).",
   del_not_unused: p => `«${p.connection || ""}» уже не помечено как неиспользуемое — нажмите «Обновить данные» и проверьте ещё раз.`,
+  tg_not_configured: "Не найдены TELEGRAM_TOKEN / TELEGRAM_CHAT_ID (ищу в .env: ALERTS, updating_tables, PLAN\\Python).",
+  tg_failed: p => `Telegram не принял сообщение: ${p.detail || ""}`,
   pwd_incomplete: "Укажите логин, пароль и хотя бы одно подключение.",
   pwd_bad_connection: "Это подключение нельзя поменять через API (не шлюз YK-10) — обновите список подключений.",
   pwd_refresh_skipped: "Пропущено: смена пароля не прошла.",
@@ -1262,10 +1264,12 @@ async function connPoll() {
 
 async function connModal() {
   openModal(`<h3>Подключения и обновления</h3><div id="cnBody"><p class="lead">Загружаю…</p></div>
-    <div class="foot"><span class="muted grow">Журналы шлюза читаются с YK-10, данные Service — от вашего имени. Сами перечитываются раз в 30 мин.</span>
+    <div class="foot"><span class="muted grow">Журналы шлюза читаются с YK-10, данные Service — от вашего имени. Сами перечитываются раз в 30 мин (утром — 15). Ошибки обновления до 10:00 — в Telegram.</span>
+      <button class="btn" id="cnTg" title="Ошибки обновления до 10:00 приходят в Telegram (бот ночных таблиц). Отправить проверочное сообщение">Проверить Telegram</button>
       <button class="btn" id="cnPwd">Сменить пароль…</button><button class="btn" id="cnRun">Обновить данные</button><button class="btn" id="cnClose">Закрыть</button></div>`, true);
   $("#cnClose").onclick = () => { clearTimeout(CONN.timer); closeModal(); load(); };
   $("#cnPwd").onclick = () => { clearTimeout(CONN.timer); pwdModal(); };
+  $("#cnTg").onclick = async () => { try { await api("tg_test", {}); toast("Проверочное сообщение отправлено в Telegram"); } catch (e) { toast(errText(e), true); } };
   $("#cnRun").onclick = async () => {
     try { const r = await api("pbi_inventory", {}); CONN.state = r.state; drawConns(); connPoll(); } catch (e) { toast(errText(e), true); }
   };

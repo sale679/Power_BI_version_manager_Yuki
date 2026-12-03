@@ -25,3 +25,4 @@ pbi_token.bin
 # Connections inventory and gateway log summary (data of this organisation)
 pbi_inventory.json
 gateway_logs_cache.json
+pbi_notify_state.json
