@@ -735,6 +735,24 @@ class Fabric:
                 for d in (data or {}).get("value") or []
                 if d.get("targetDataflowId")]
 
+    def dataflow_data_time(self, ws: dict, item: str) -> Optional[str]:
+        """When the data of a dataflow was last written (the latest
+        partition refreshTime of its tables) - the last success even
+        when the refresh history is too short to show it."""
+        if not self._group(ws):
+            return None
+        _, _, data = self._call(
+            "GET", f"{self._group(ws)}/dataflows/{item}", audience="pbi")
+        times = [str(p["refreshTime"])
+                 for e in (data or {}).get("entities") or []
+                 for p in e.get("partitions") or [] if p.get("refreshTime")]
+        return max(times) if times else None
+
+    def delete_dataflow(self, ws: dict, item: str) -> None:
+        """Delete a dataflow (needs Dataflow.ReadWrite.All)."""
+        self._call("DELETE", f"{self._group(ws)}/dataflows/{item}",
+                   audience="dataflow")
+
     def item_sources(self, ws: dict, kind: str, item: str) -> list[dict]:
         """Data sources of a dataset or dataflow: [{type, path, ...}]."""
         coll = "datasets" if kind == "model" else "dataflows"

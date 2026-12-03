@@ -3101,6 +3101,17 @@ def _inv_item(kind: str, ws: dict, it: dict) -> dict:
     try:
         if kind == "dataflow":
             m["history"] = FAB.dataflow_history(ws, m["id"])
+            if m["history"] and not m["history"].get("last_ok"):
+                # No success in the short history: when the data was
+                # last written is the last success.
+                try:
+                    written = FAB.dataflow_data_time(ws, m["id"])
+                except pbi.PbiError as exc:
+                    log.info("data time of %s: %s", m["name"], exc)
+                    written = None
+                if written:
+                    m["history"]["last_ok"] = written
+                    m["history"]["last_ok_from"] = "data"
         elif m["refreshable"]:
             m["history"] = FAB.refresh_history(ws, m["id"])
             m["schedule"] = FAB.schedule(ws, m["id"])
@@ -4010,6 +4021,55 @@ def act_pbi_delete_connections(body: dict) -> dict:
     return _job_start("delete", tasks, worker)
 
 
+def act_pbi_delete_dataflows(body: dict) -> dict:
+    """Delete old dataflows: {"ids": [...]}.
+
+    Only dataflows the last inventory counts as old (tab «Старые») are
+    accepted; every deletion goes to the journal.
+    """
+    ids = [str(x).lower() for x in body.get("ids") or []]
+    if not ids:
+        raise AppError("pbi_nothing")
+    data = inventory_data() or {}
+    by_id = {m["id"]: m for m in data.get("models", [])}
+    old = old_ids(data)
+    tasks = []
+    for mid in ids:
+        m = by_id.get(mid)
+        if m is None or m.get("kind") != "dataflow" or mid not in old:
+            raise AppError("del_not_old", item=(m or {}).get("name") or mid)
+        tasks.append({"kind": "delete", "model": mid, "name": m["name"],
+                      "path": m["workspace"]})
+    AUTH.token("pbi")
+    try:
+        AUTH.token("dataflow")
+    except pbi.PbiError as exc:
+        if exc.code in ("pbi_consent_required", "pbi_consent_settling"):
+            raise AppError("dataflow_consent") from None
+        raise
+
+    def worker(task: dict, item: dict) -> dict:
+        m = by_id[task["model"]]
+        FAB.delete_dataflow(_ws_of(m), m["id"])
+        last_ok = (m.get("history") or {}).get("last_ok") or ""
+        log.info("dataflow %s (%s) deleted", m["name"], m["workspace"])
+        with LOCK:
+            reg = load_registry()
+            journal(reg, "pbi_dataflow_deleted", name=m["name"],
+                    workspace=m["workspace"], owner=m.get("owner") or "",
+                    last_ok=last_ok)
+            save_registry(reg)
+        with _INV_FILE_LOCK:
+            inv = inventory_data()
+            if inv:
+                inv["models"] = [x for x in inv.get("models", [])
+                                 if x["id"] != m["id"]]
+                write_json(INVENTORY_FILE, inv)
+        return {}
+
+    return _job_start("delete", tasks, worker)
+
+
 def act_pbi_set_model(body: dict) -> dict:
     """Which Service model shows the refresh state of a report cell.
 
@@ -4260,9 +4320,8 @@ def notify_refresh_failures(data: Optional[dict]) -> int:
                                                             "error"):
                 continue
             if re.search(r"usage metrics", m.get("name", ""), re.I) \
-                    or on_demand(m) or m.get("personal") \
-                    or m["id"] in old \
-                    or NOT_PROD_WS.search(m.get("workspace", "")):
+                    or set_aside(m) or m.get("personal") \
+                    or m["id"] in old:
                 continue
             when = _utc(last.get("end") or last.get("start") or "")
             if when is None:
@@ -4314,7 +4373,7 @@ def on_demand(m: dict) -> bool:
 STALE_DAYS = 60
 # A dataflow nobody reads that fails in all the history Service gives
 # (10 tries) is old once it has been failing this long.
-FAILING_DAYS = 14
+FAILING_DAYS = 3
 
 
 def _days_ago(stamp_: Optional[str], now: datetime) -> Optional[float]:
@@ -4501,6 +4560,7 @@ ACTIONS = {
     "pbi_set_password": act_pbi_set_password,
     "pbi_set_model": act_pbi_set_model,
     "pbi_delete_connections": act_pbi_delete_connections,
+    "pbi_delete_dataflows": act_pbi_delete_dataflows,
     "pbi_inventory": act_pbi_inventory,
     "pbi_inventory_get": act_pbi_inventory_get,
     "pbi_login": act_pbi_login,

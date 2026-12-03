@@ -574,6 +574,7 @@ const ERR = {
   pbi_operation_timeout: "Power BI не ответил за 10 минут — проверьте результат кнопкой «Сверить».",
   bad_env: p => `Неизвестная среда ${p.env || ""}.`,
   pbi_model_linked: "Отчёт привязан для публикации — модель берётся из этой привязки («Привязать…» в ячейке).",
+  del_not_old: p => `«${p.item || ""}» уже не в «Старых» — нажмите «Обновить данные» и проверьте ещё раз.`,
   del_not_unused: p => `«${p.connection || ""}» уже не помечено как неиспользуемое — нажмите «Обновить данные» и проверьте ещё раз.`,
   tg_not_configured: "Не найдены TELEGRAM_TOKEN / TELEGRAM_CHAT_ID (ищу в .env: ALERTS, updating_tables, PLAN\\Python).",
   tg_failed: p => `Telegram не принял сообщение: ${p.detail || ""}`,
@@ -1412,6 +1413,7 @@ function drawConns() {
   if ($("#cnReset")) $("#cnReset").onclick = () => { CONN.q = ""; CONN.kind = ""; CONN.onlyBad = false; drawConns(); };
   document.querySelectorAll("[data-cnshow]").forEach(b => b.onclick = () => { CONN.tab = "models"; CONN.kind = b.dataset.cnshow; CONN.q = ""; drawConns(); });
   document.querySelectorAll("[data-cndel]").forEach(b => b.onclick = () => { clearTimeout(CONN.timer); delModal(b.dataset.cndel === "1" ? null : new Set([b.dataset.cndel])); });
+  document.querySelectorAll("[data-dfdel]").forEach(b => b.onclick = () => { clearTimeout(CONN.timer); dfDelModal(b.dataset.dfdel === "1" ? null : new Set([b.dataset.dfdel])); });
   document.querySelectorAll("[data-cnpwd]").forEach(b => b.onclick = () => { clearTimeout(CONN.timer); pwdModal(); });
   const q = $("#cnQ");
   if (q) q.oninput = () => { CONN.q = q.value; const pos = q.selectionStart; drawConns(); const q2 = $("#cnQ"); q2.focus(); q2.setSelectionRange(pos, pos); };
@@ -1594,7 +1596,38 @@ function delModal(preselect) {
   };
 }
 
-async function delProgress(id) {
+/* Old dataflows (tab «Старые») to delete in Service. */
+function dfDelModal(preselect) {
+  const d = CONN.data;
+  if (!d) return;
+  const list = d.models.filter(m => m.kind === "dataflow" && isOld(m)).sort((a, b) => a.workspace.localeCompare(b.workspace) || a.name.localeCompare(b.name));
+  if (!list.length) return toast("Старых потоков данных нет");
+  const pre = preselect || new Set(list.map(m => m.id));
+  const okText = m => { const h = m.history || {}; return h.last_ok ? `${h.last_ok_from === "data" ? "данные записаны" : "успешно"} ${shortDT(h.last_ok).split(" ")[0]}` : "успешных не было"; };
+  openModal(`<h3>Удалить старые потоки данных</h3>
+    <p class="lead">Давно не обновлялись, и их не читает ни одна живая модель или поток. Удаление в Service <b>не отменить</b> — каждое записывается в журнал программы
+      (имя, рабочая область, владелец), чтобы при необходимости знать, что было.</p>
+    <h4>Потоки данных (${list.length}) <button class="link" id="dfAll">все</button> · <button class="link" id="dfNone">снять</button></h4>
+    <div class="pwlist">${list.map(m => `<label class="pwrow"><input type="checkbox" data-dfd="${esc(m.id)}" ${pre.has(m.id) ? "checked" : ""}>
+      <span class="grow"><b>${esc(m.name)}</b> <span class="muted">${esc(m.workspace)}${m.owner ? " · " + esc(m.owner) : ""}</span>
+      <br><span class="muted">${esc(okText(m))}</span></span></label>`).join("")}</div>
+    <div class="muted" style="margin-top:8px">Нужны права администратора или участника рабочей области и разрешение Dataflow.ReadWrite.All (то же, что для обновления потоков).</div>
+    <div class="foot"><button class="btn" id="dfNo">Отмена</button><button class="btn danger" id="dfGo">Удалить</button></div>`, true);
+  const boxes = () => [...document.querySelectorAll("[data-dfd]")];
+  $("#dfAll").onclick = () => boxes().forEach(b => b.checked = true);
+  $("#dfNone").onclick = () => boxes().forEach(b => b.checked = false);
+  $("#dfNo").onclick = () => connModal();
+  $("#dfGo").onclick = async () => {
+    const ids = boxes().filter(b => b.checked).map(b => b.dataset.dfd);
+    if (!ids.length) return toast("Отметьте потоки данных", true);
+    if (!await confirmBox("Удалить потоки данных?", `Будет удалено <b>${ids.length}</b> ${plural(ids.length, "поток данных", "потока данных", "потоков данных")} в Power BI Service. Это не отменить.`, "Удалить")) return dfDelModal(new Set(ids));
+    let job;
+    try { job = (await api("pbi_delete_dataflows", { ids })).job; } catch (e) { return toast(errText(e), true); }
+    delProgress(job, "Удаление потоков данных");
+  };
+}
+
+async function delProgress(id, title = "Удаление подключений") {
   const tick = async () => {
     let job;
     try { job = await api("pbi_job", { job: id }); } catch (e) { return toast(errText(e), true); }
@@ -1603,7 +1636,7 @@ async function delProgress(id) {
       <div style="flex:1"><b>${esc(it.name || "(без имени)")}</b> <span class="cpath">${esc(it.path || "")}</span>
       ${it.ok === false ? `<br><span style="color:var(--bad)">${esc(errText(it.error))}</span>` : it.ok ? ` <span class="muted">удалено</span>` : ""}</div></div>`).join("");
     const done = job.status !== "running";
-    openModal(`<h3>Удаление подключений</h3><p class="lead">${done ? "Готово." : "Идёт…"} ${job.items.length}/${job.total}</p>${rows}
+    openModal(`<h3>${esc(title)}</h3><p class="lead">${done ? "Готово." : "Идёт…"} ${job.items.length}/${job.total}</p>${rows}
       ${done && consent ? `<div class="alert" style="margin-top:10px">Часть подключений удаляется только через Fabric API: добавьте в Entra разрешение
         <b>Connection.ReadWrite.All</b> (Power BI Service → делегированные), затем «Дать доступ» и повторите.
         <div style="margin-top:8px"><button class="btn sm primary" id="dlConsent">Дать доступ</button></div></div>` : ""}
@@ -1674,15 +1707,17 @@ function oldTab(d) {
   return `<p class="lead">Не обновлялись успешно больше ${STALE_DAYS} дней (или ни разу, хотя созданы давно), а поток данных при этом не читает ни одна живая модель или поток.
       Здесь они только для справки: в «Что исправить», счётчики, списки моделей и подключений, «Обновить все» и Telegram не попадают.
       Если что-то из этого нужно — обновите, и оно вернётся на свои вкладки. Ненужное лучше удалить в Service.</p>
+    ${ms.some(m => m.kind === "dataflow") ? `<div style="margin:-4px 0 10px"><button class="btn sm danger" data-dfdel="1">Удалить старые потоки данных…</button></div>` : ""}
     ${ms.length ? `<table class="nt"><tr><th>Модель / поток данных</th><th>Последнее успешное</th><th>Последняя попытка</th><th>Кто читает</th><th></th></tr>
       ${ms.map(m => { const h = m.history || {}, l = h.last || {};
         const readers = (m.read_by || []).map(id => byId.get(id)).filter(Boolean);
         return `<tr><td><a href="${esc(modelUrl(m))}" target="_blank" rel="noopener"><b>${esc(m.name)}</b></a>${m.kind === "dataflow" ? ` <span class="muted">поток данных</span>` : ""}
           <div class="muted">${esc(m.personal ? "Моя рабочая область" : m.workspace)}${m.owner ? " · " + esc(m.owner) : ""}</div></td>
-          <td class="num">${h.last_ok ? when(h.last_ok) : `<span class="muted">${h.n >= 10 ? "нет в доступной истории" : "ни разу"}</span>`}</td>
+          <td class="num">${h.last_ok ? `${when(h.last_ok)}${h.last_ok_from === "data" ? `<div class="muted">данные записаны</div>` : ""}` : `<span class="muted">${h.n >= 10 ? "нет в доступной истории" : "ни разу"}</span>`}</td>
           <td class="num">${l.start || l.end ? `${when(l.end || l.start)}<div class="muted">${esc(String(l.status || ""))}</div>` : "—"}</td>
           <td>${readers.length ? readers.map(r => `${esc(r.name)} <span class="muted">· ${esc(r.workspace)}</span>`).join("<br>") : `<span class="muted">${m.kind === "dataflow" ? "никто" : ""}</span>`}</td>
-          <td>${m.refreshable !== false ? `<button class="ibtn" data-cnref="${esc(m.id)}" ${(CONN.queue || []).includes(m.id) || String(l.status || "").toLowerCase() === "unknown" ? "disabled" : ""}>Обновить</button>` : ""}</td></tr>`; }).join("")}</table>` : ""}
+          <td>${m.refreshable !== false ? `<button class="ibtn" data-cnref="${esc(m.id)}" ${(CONN.queue || []).includes(m.id) || String(l.status || "").toLowerCase() === "unknown" ? "disabled" : ""}>Обновить</button>` : ""}
+            ${m.kind === "dataflow" ? `<button class="ibtn" data-dfdel="${esc(m.id)}" title="Удалить поток данных в Service">Удалить…</button>` : ""}</td></tr>`; }).join("")}</table>` : ""}
     ${cs.length ? `<h4 style="margin-top:14px">Подключения только старых моделей — ${cs.length}</h4>
       <table class="nt"><tr><th>Подключение</th><th>Сервер / файл</th><th>Кто использует</th></tr>
       ${cs.map(c => `<tr><td><b>${esc(c.name || "(без имени)")}</b><div class="muted">${esc(c.kind)}${c.type ? " · " + esc(c.type) : ""}</div></td>
@@ -2491,7 +2526,8 @@ const J = {
   pbi_published: d => `Опубликована в Power BI <b>v${esc(d.version)}</b> → «${esc(d.workspace)}»${d.created ? " (создан новый отчёт)" : ""}${d.refresh === "requested" ? "; запущено обновление данных" : ""}`,
   pbi_linked: d => d.new ? `Power BI: при публикации будет создан новый отчёт в «${esc(d.workspace)}»` : `Привязан к отчёту в Power BI «${esc(d.workspace)}»`,
   pbi_unlinked: () => "Отвязан от Power BI Service",
-  pbi_connection_deleted: d => `Удалено подключение Power BI «${esc(d.name || "без имени")}» — ${esc(d.kind || "")} ${esc(d.path || "")}`
+  pbi_connection_deleted: d => `Удалено подключение Power BI «${esc(d.name || "без имени")}» — ${esc(d.kind || "")} ${esc(d.path || "")}`,
+  pbi_dataflow_deleted: d => `Удалён поток данных Power BI «${esc(d.name || "")}» — ${esc(d.workspace || "")}${d.owner ? ", владелец " + esc(d.owner) : ""}${d.last_ok ? ", последнее успешное " + esc(String(d.last_ok).slice(0, 10)) : ""}`
 };
 function repName(id) { return (S.reports.find(r => r.id === id) || {}).name || id || ""; }
 function renderJournal() {

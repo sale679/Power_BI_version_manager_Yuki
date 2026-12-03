@@ -589,6 +589,29 @@ class QueueClaimTest(unittest.TestCase):
         self.assertNotIn("a", rm._RUNNING)
 
 
+class DeleteDataflowsTest(unittest.TestCase):
+    """Only old dataflows can be deleted by the button."""
+
+    def test_refuses_not_old(self):
+        ago = OldItemsTest.ago
+        data = {"models": [
+            {"id": "live", "kind": "dataflow", "refreshable": True,
+             "read_by": [], "history": {"last": {"status": "Completed"},
+                                        "last_ok": ago(1), "n": 3}},
+            {"id": "model", "kind": "model", "refreshable": True,
+             "history": {"last": {"status": "Failed"},
+                         "last_ok": ago(400), "n": 3}}]}
+        saved = rm.inventory_data
+        rm.inventory_data = lambda: data
+        try:
+            for mid in ("live", "model", "nope"):
+                with self.assertRaises(rm.AppError) as cm:
+                    rm.act_pbi_delete_dataflows({"ids": [mid]})
+                self.assertEqual(cm.exception.code, "del_not_old")
+        finally:
+            rm.inventory_data = saved
+
+
 class CredRejectedTest(unittest.TestCase):
     def test_codes(self):
         self.assertTrue(rm.cred_rejected({"error_code": rm.CRED_ERROR}))
