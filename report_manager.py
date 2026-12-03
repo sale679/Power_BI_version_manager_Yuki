@@ -3914,11 +3914,22 @@ def send_telegram(text: str) -> None:
         try:
             with urllib.request.urlopen(urllib.request.Request(url, data),
                                         timeout=20, context=ctx) as resp:
-                if resp.status != 200:
-                    raise AppError("tg_failed", detail=f"HTTP {resp.status}")
+                answer = json.loads(resp.read() or b"{}")
+            chat_info = (answer.get("result") or {}).get("chat") or {}
+            log.info("telegram: sent, message %s to %s %s",
+                     (answer.get("result") or {}).get("message_id"),
+                     chat_info.get("type"),
+                     chat_info.get("title") or chat_info.get("username")
+                     or chat_info.get("first_name") or "")
         except OSError as exc:
             # The token is part of the URL: never put the URL in errors.
             reason = getattr(exc, "reason", exc)
+            if hasattr(exc, "read"):
+                try:
+                    reason = json.loads(exc.read()).get("description",
+                                                        reason)
+                except (ValueError, OSError):
+                    pass
             detail = f"{type(exc).__name__}: {reason}"
             if token in detail:
                 detail = type(exc).__name__
