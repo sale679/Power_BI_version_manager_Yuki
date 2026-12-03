@@ -24,14 +24,16 @@ import sys
 import threading
 import time
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 
+import gateway_logs as gwlogs
 import pbi_service as pbi
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = APP_DIR / "config.json"
@@ -246,6 +248,8 @@ def validate_config(cfg: dict) -> dict:
         },
         # Edited in config.json only; the settings screen keeps it as is.
         "nightly": cfg.get("nightly", CONFIG.get("nightly") or {}),
+        "gateway_logs": cfg.get("gateway_logs",
+                                CONFIG.get("gateway_logs") or {}),
         "autolink_by": cfg.get("autolink_by", CONFIG.get("autolink_by"))
         or "pbip",
     }
@@ -1581,6 +1585,7 @@ def build_state() -> dict:
             "compare": compare_summary(),
             "nightly": nightly_state(),
             "pbi": pbi_state(),
+            "inventory": inventory_brief(),
         }
 
 
@@ -3012,7 +3017,370 @@ def act_pbi_job(body: dict) -> dict:
         return dict(job, items=[dict(i) for i in job["items"]])
 
 
+# ------------------------------------------------- connections inventory
+#
+# What is connected where: every connection the user can see (Fabric
+# connections API), every model and dataflow in the user's workspaces
+# with its data sources, schedule and last refresh, and what the
+# on-premises gateway on YK-10 really did (its report logs). Read only:
+# nothing is changed or deleted in the service.
+
+INVENTORY_FILE = APP_DIR / "pbi_inventory.json"
+GWLOG_CACHE = APP_DIR / "gateway_logs_cache.json"
+INV: dict = {"status": "idle", "step": "", "done": 0, "total": 0,
+             "started": None, "finished": None, "error": None}
+_INV_LOCK = threading.Lock()
+# A connection the gateway used within this many days counts as in use.
+LOG_RECENT_DAYS = 45
+
+
+def _gw_cfg() -> tuple[str, int]:
+    c = CONFIG.get("gateway_logs") or {}
+    return (str(c.get("dir") or gwlogs.DEFAULT_DIR),
+            int(c.get("days") or gwlogs.DEFAULT_DAYS))
+
+
+def _inv_step(text: str, done: Optional[int] = None,
+              total: Optional[int] = None) -> None:
+    with _INV_LOCK:
+        INV["step"] = text
+        if done is not None:
+            INV["done"] = done
+        if total is not None:
+            INV["total"] = total
+
+
+def _perr(exc: Exception) -> dict:
+    if isinstance(exc, (AppError, pbi.PbiError)):
+        return {"code": exc.code, "params": exc.params}
+    return {"code": "internal", "params": {"detail": str(exc)}}
+
+
+def _inv_item(kind: str, ws: dict, it: dict) -> dict:
+    """One model or dataflow: data sources, schedule, last refresh."""
+    m = {"kind": kind, "id": str(it.get("id") or it.get("objectId")
+                                 or "").lower(),
+         "name": it.get("name") or "",
+         "workspace": ws.get("displayName") or "",
+         "workspace_id": str(ws.get("id", "")).lower(),
+         "personal": str(ws.get("type", "")).lower() == "personal",
+         "owner": it.get("configuredBy") or "",
+         "refreshable": bool(it.get("isRefreshable", True)),
+         "sources": [], "history": None, "schedule": None, "errors": []}
+    try:
+        m["sources"] = FAB.item_sources(ws, kind, m["id"])
+    except pbi.PbiError as exc:
+        m["errors"].append(_perr(exc))
+    try:
+        if kind == "dataflow":
+            m["history"] = FAB.dataflow_history(ws, m["id"])
+        elif m["refreshable"]:
+            m["history"] = FAB.refresh_history(ws, m["id"])
+            m["schedule"] = FAB.schedule(ws, m["id"])
+    except pbi.PbiError as exc:
+        m["errors"].append(_perr(exc))
+    return m
+
+
+def _service_part(out: dict) -> tuple[list, list, dict]:
+    """Connections, models/dataflows and workspace names from Service."""
+    conns: list = []
+    models: list = []
+    ws_names: dict = {}
+    _inv_step("подключения в Power BI Service")
+    try:
+        conns = FAB.connections()
+    except pbi.PbiError as exc:
+        out["errors"].append(dict(_perr(exc), where="connections"))
+    try:
+        out["gateways"] = FAB.gateways()
+    except pbi.PbiError as exc:
+        log.info("gateways list: %s", exc)
+    _inv_step("рабочие области")
+    try:
+        wss = FAB.workspaces()
+    except pbi.PbiError as exc:
+        out["errors"].append(dict(_perr(exc), where="workspaces"))
+        wss = []
+    try:
+        AUTH.token("pbi")
+    except pbi.PbiError as exc:
+        # Without the Power BI API consent only connections are read.
+        out["errors"].append(dict(_perr(exc), where="models_all"))
+        for ws in wss:
+            ws_names[str(ws.get("id", "")).lower()] = ws.get(
+                "displayName") or ""
+        return conns, models, ws_names
+    items = []
+    for i, ws in enumerate(wss):
+        name = ws.get("displayName") or ""
+        ws_names[str(ws.get("id", "")).lower()] = name
+        _inv_step("рабочая область «" + name + "»", i, len(wss))
+        for kind, getter in (("model", FAB.datasets),
+                             ("dataflow", FAB.dataflows)):
+            try:
+                items += [(kind, ws, it) for it in getter(ws)]
+            except pbi.PbiError as exc:
+                out["errors"].append(dict(_perr(exc), where=kind,
+                                          workspace=name))
+    _inv_step("модели и потоки данных", 0, len(items))
+    with ThreadPoolExecutor(4) as pool:
+        futures = [pool.submit(_inv_item, *x) for x in items]
+        for n, fut in enumerate(futures, 1):
+            models.append(fut.result())
+            _inv_step("модели и потоки данных", n, len(items))
+    return conns, models, ws_names
+
+
+def _norm_name(name: str) -> str:
+    return re.sub(r"\W+", "", str(name).lower())
+
+
+def _registry_names() -> tuple[dict, dict]:
+    """{model id: report name} from links, {normalised name: name}."""
+    try:
+        reg = load_registry()
+    except Exception:  # noqa: BLE001 - only a hint
+        return {}, {}
+    names = {r["id"]: r["name"] for r in reg["reports"]}
+    by_model = {}
+    for rid, envs in reg.get("service", {}).items():
+        for entry in envs.values():
+            if entry.get("model_id") and rid in names:
+                by_model[str(entry["model_id"]).lower()] = names[rid]
+    by_name = {_norm_name(n): n for n in names.values()}
+    return by_model, by_name
+
+
+def _recent(iso: str, days: int) -> bool:
+    when = _utc(iso) if iso else None
+    if when is None:
+        return False
+    return (datetime.now(timezone.utc) - when).days < days
+
+
+def _build_inventory(out: dict, conns: list, models: list,
+                     ws_names: dict, logs: Optional[dict]) -> None:
+    gw_names = out.get("gateways") or {}
+    log_src = (logs or {}).get("sources", {})
+    log_ds = (logs or {}).get("datasets", {})
+    by_model, by_name = _registry_names()
+    model_by_id = {m["id"]: m for m in models}
+
+    def named(ids: list) -> list:
+        return [{"id": d, "name": model_by_id.get(d, {}).get("name", "")}
+                for d in ids[:30]]
+
+    cl = []
+    for c in conns:
+        det = c.get("connectionDetails") or {}
+        cred = c.get("credentialDetails") or {}
+        gid = str(c.get("gatewayId") or "").lower()
+        cl.append({"id": str(c.get("id", "")).lower(),
+                   "name": c.get("displayName") or "",
+                   "type": c.get("connectivityType") or "",
+                   "gateway_id": gid, "gateway": gw_names.get(gid, ""),
+                   "kind": det.get("type") or "",
+                   "path": det.get("path") or "",
+                   "credential": cred.get("credentialType") or "",
+                   "used_by": [], "maybe_used_by": [], "log": None})
+    by_id = {c["id"]: c for c in cl}
+    by_path: dict = {}
+    for c in cl:
+        by_path.setdefault(gwlogs.path_key(c["path"]), []).append(c)
+
+    for m in models:
+        m["report"] = (by_model.get(m["id"])
+                       or by_name.get(_norm_name(m["name"]), ""))
+        m["log"] = log_ds.get(m["id"])
+        ref = {"kind": m["kind"], "id": m["id"], "name": m["name"],
+               "workspace": m["workspace"]}
+        for s in m["sources"]:
+            c = by_id.get(s.get("datasource_id", ""))
+            if c is None:
+                cands = by_path.get(gwlogs.path_key(s["path"]), [])
+                if len(cands) == 1:
+                    c = cands[0]
+                elif cands:
+                    s["candidates"] = [x["id"] for x in cands]
+                    for x in cands:
+                        if ref not in x["maybe_used_by"]:
+                            x["maybe_used_by"].append(ref)
+            if c is not None:
+                s["connection_id"] = c["id"]
+                s["connection"] = c["name"]
+                if ref not in c["used_by"]:
+                    c["used_by"].append(ref)
+
+    # Failed refreshes point at the source that failed: mark the
+    # connection the model uses for it (wrong password and the like).
+    for m in models:
+        last = (m.get("history") or {}).get("last") or {}
+        if str(last.get("status", "")).lower() not in ("failed", "error"):
+            continue
+        epath = gwlogs.path_key(last.get("error_path", ""))
+        for s in m["sources"]:
+            if not s.get("connection_id"):
+                continue
+            if epath and gwlogs.path_key(s["path"]) != epath:
+                continue
+            c = by_id[s["connection_id"]]
+            c.setdefault("failing", []).append(
+                {"name": m["name"], "workspace": m["workspace"],
+                 "code": last.get("error_code", ""),
+                 "error": last.get("error", ""), "exact": bool(epath)})
+
+    seen_paths = set()
+    for c in cl:
+        key = gwlogs.path_key(c["path"])
+        seen_paths.add(key)
+        # The logs are of the gateway on YK-10: personal gateways and
+        # cloud connections are not in them.
+        src = log_src.get(key) if c["type"] == "OnPremisesGateway" else None
+        hidden_ds = []
+        if src:
+            hidden_ds = [d for d in src["datasets"] if d not in model_by_id]
+            c["log"] = {"first": src["first"], "last": src["last"],
+                        "n": src["n"], "variants": src["variants"],
+                        "hidden": len(hidden_ds),
+                        "datasets": named(src["datasets"])}
+        # The log knows the path, not the connection: its activity keeps
+        # a connection only while it is not explained by visible models
+        # (models not read, or models outside the user's workspaces).
+        unexplained = not models or bool(hidden_ds)
+        if c["used_by"]:
+            c["status"] = "used"
+        elif c["maybe_used_by"]:
+            c["status"] = "maybe"
+        elif (src and unexplained
+              and _recent(src["last"], LOG_RECENT_DAYS)):
+            c["status"] = "log"
+        elif not models:
+            # Models were not read: nothing to say who uses it.
+            c["status"] = "unknown"
+        else:
+            c["status"] = "unused"
+        same = [x["name"] for x in by_path.get(key, [])
+                if x is not c and x["used_by"]]
+        c["same_path_used"] = same[:5]
+    out["connections"] = sorted(cl, key=lambda c: (c["status"] != "unused",
+                                                   c["name"].lower()))
+    out["log_sources"] = sorted(
+        (dict(s, key=k, datasets=named(s["datasets"]))
+         for k, s in log_src.items() if k not in seen_paths),
+        key=lambda s: s["last"], reverse=True)
+    out["models"] = sorted(models, key=lambda m: (m["workspace"].lower(),
+                                                  m["name"].lower()))
+    hidden = []
+    for did, d in log_ds.items():
+        if did in model_by_id:
+            continue
+        hidden.append(dict(d, id=did, workspace=ws_names.get(
+            d.get("workspace_id", ""), ""), report=by_model.get(did, "")))
+    out["hidden_models"] = sorted(hidden, key=lambda d: d["last"],
+                                  reverse=True)
+
+
+def _inventory_scan() -> None:
+    out: dict = {"date": now_iso(), "user": "", "errors": [],
+                 "signed_in": False, "log": None, "gateways": {},
+                 "connections": [], "models": [], "hidden_models": [],
+                 "log_sources": []}
+    logs = None
+    try:
+        folder, days = _gw_cfg()
+        _inv_step("журналы шлюза")
+        logs = gwlogs.summary(Path(folder), days, GWLOG_CACHE, _inv_step)
+        out["log"] = {k: logs[k] for k in ("folder", "days", "since",
+                                            "until")}
+    except Exception as exc:  # noqa: BLE001 - shown in the UI
+        log.exception("gateway logs")
+        out["errors"].append({"code": "gw_logs", "where": "gateway_logs",
+                              "params": {"detail": str(exc)}})
+    conns: list = []
+    models: list = []
+    ws_names: dict = {}
+    if AUTH.status()["signed_in"]:
+        out["signed_in"] = True
+        out["user"] = AUTH.user
+        conns, models, ws_names = _service_part(out)
+    _build_inventory(out, conns, models, ws_names, logs)
+    write_json(INVENTORY_FILE, out)
+
+
+def _inventory_run() -> None:
+    status = "done"
+    try:
+        _inventory_scan()
+    except Exception as exc:  # noqa: BLE001 - shown in the UI
+        log.exception("inventory failed")
+        status = "error"
+        with _INV_LOCK:
+            INV["error"] = _perr(exc)
+    with _INV_LOCK:
+        INV.update(status=status, finished=now_iso(), step="")
+
+
+def _inventory_payload() -> dict:
+    with _INV_LOCK:
+        state = dict(INV)
+    data = None
+    if INVENTORY_FILE.exists():
+        try:
+            data = load_json(INVENTORY_FILE)
+        except (OSError, ValueError):
+            data = None
+    return {"state": state, "data": data, "auth": AUTH.status()}
+
+
+def act_pbi_inventory(body: dict) -> dict:
+    """Start reading connections, models and gateway logs."""
+    with _INV_LOCK:
+        if INV["status"] != "running":
+            INV.update(status="running", step="", done=0, total=0,
+                       started=now_iso(), finished=None, error=None)
+            threading.Thread(target=_inventory_run, daemon=True).start()
+    return _inventory_payload()
+
+
+def act_pbi_inventory_get(body: dict) -> dict:
+    return _inventory_payload()
+
+
+_BRIEF: dict = {"mtime": None, "data": {}}
+
+
+def inventory_brief() -> dict:
+    """Counts for the top bar chip, re-read when the file changes."""
+    with _INV_LOCK:
+        running = INV["status"] == "running"
+    try:
+        mtime = INVENTORY_FILE.stat().st_mtime
+    except OSError:
+        return {"running": running}
+    if _BRIEF["mtime"] != mtime:
+        try:
+            d = load_json(INVENTORY_FILE)
+        except (OSError, ValueError):
+            return {"running": running}
+        failed = 0
+        for m in d.get("models", []):
+            last = (m.get("history") or {}).get("last") or {}
+            if str(last.get("status", "")).lower() in ("failed", "error"):
+                failed += 1
+        failed += sum(1 for h in d.get("hidden_models", [])
+                      if (h.get("refresh") or {}).get("last_failed"))
+        _BRIEF.update(mtime=mtime, data={
+            "date": d.get("date"),
+            "unused": sum(1 for c in d.get("connections", [])
+                          if c.get("status") == "unused"),
+            "failed": failed})
+    return dict(_BRIEF["data"], running=running)
+
+
 ACTIONS = {
+    "pbi_inventory": act_pbi_inventory,
+    "pbi_inventory_get": act_pbi_inventory_get,
     "pbi_login": act_pbi_login,
     "pbi_logout": act_pbi_logout,
     "pbi_status": act_pbi_status,
@@ -3115,7 +3483,7 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(size) or b"{}")
             self._send(200, action(body))
-        except AppError as exc:
+        except (AppError, pbi.PbiError) as exc:
             self._send(400, {"code": exc.code, "params": exc.params})
         except Exception as exc:  # noqa: BLE001 - shown in the UI
             log.exception("action %s failed", name)

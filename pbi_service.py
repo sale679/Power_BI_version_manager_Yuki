@@ -38,8 +38,10 @@ FABRIC = "https://api.fabric.microsoft.com/v1"
 PBI_REST = "https://api.powerbi.com/v1.0/myorg"
 LOGIN = "https://login.microsoftonline.com"
 FABRIC_SCOPES = ("https://api.fabric.microsoft.com/Item.ReadWrite.All "
-                 "https://api.fabric.microsoft.com/Workspace.Read.All")
-PBI_SCOPES = "https://analysis.windows.net/powerbi/api/Dataset.ReadWrite.All"
+                 "https://api.fabric.microsoft.com/Workspace.Read.All "
+                 "https://api.fabric.microsoft.com/Connection.Read.All")
+PBI_SCOPES = ("https://analysis.windows.net/powerbi/api/Dataset.ReadWrite.All "
+              "https://analysis.windows.net/powerbi/api/Dataflow.Read.All")
 APPS_SCOPES = "https://analysis.windows.net/powerbi/api/App.Read.All"
 # Power BI API scopes asked in the second sign-in step (one consent).
 PBI_CONSENT = (PBI_SCOPES, APPS_SCOPES)
@@ -443,6 +445,92 @@ def _id_token_user(id_token: str) -> str:
         return ""
 
 
+REFRESH_CODES = {
+    "DM_GWPipeline_Gateway_InvalidConnectionCredentials":
+        "неверные учётные данные подключения (логин / пароль)",
+    "DM_GWPipeline_Gateway_MashupDataAccessError": "ошибка чтения данных",
+    "DM_GWPipeline_Client_GatewayUnreachable": "шлюз недоступен",
+    "DM_GWPipeline_Gateway_DataSourceAccessError":
+        "нет доступа к источнику данных",
+    "DMTS_OAuthTokenRefreshFailedError":
+        "истёк вход OAuth — заново ввести учётные данные в настройках модели",
+    "DMTS_DatasourceHasNoCredentialError":
+        "у источника не заданы учётные данные",
+}
+
+
+def _refresh_error(raw: Any) -> dict:
+    """{"text", "code", "path"} of a refresh error (serviceExceptionJson).
+
+    Power BI nests the cause: {"error": {"code", "pbi.error": {"code",
+    "details": [{"code", "detail": {"value"}}]}}}; the details hold the
+    underlying message and the data source kind / path.
+    """
+    if not raw:
+        return {"text": "", "code": "", "path": ""}
+    try:
+        exc = json.loads(raw)
+    except (ValueError, TypeError):
+        return {"text": str(raw)[:600], "code": "", "path": ""}
+    if not isinstance(exc, dict):
+        return {"text": str(raw)[:600], "code": "", "path": ""}
+    desc = exc.get("errorDescription")
+    if "error" not in exc and isinstance(desc, str)             and desc.lstrip().startswith("{"):
+        # {"errorCode": "...ProcessingError", "errorDescription": "<JSON>"}
+        inner = _refresh_error(desc)
+        if inner["code"]:
+            return inner
+    if "error" not in exc:
+        text = str(desc or exc.get("errorCode") or "")
+        return {"text": text[:600], "code": str(exc.get("errorCode") or ""),
+                "path": ""}
+    err = exc.get("error") or {}
+    pe = err.get("pbi.error") or {}
+    code = str(pe.get("code") or err.get("code") or "")
+    det = {}
+    for d in pe.get("details") or []:
+        val = (d.get("detail") or {}).get("value")
+        if val is not None:
+            det[str(d.get("code", ""))] = str(val)
+    msg = det.get("DM_ErrorDetailNameCode_UnderlyingErrorMessage", "")
+    # ValueError.DataSourcePath, CredentialError.DataSourcePath, ...
+    kind = next((v for k, v in det.items()
+                 if k.endswith(".DataSourceKind")), "")
+    path = next((v for k, v in det.items()
+                 if k.endswith(".DataSourcePath")), "")
+    parts = [REFRESH_CODES.get(code, code)]
+    if msg and msg not in parts[0]:
+        parts.append(msg)
+    if path:
+        parts.append(f"источник: {kind} {path}".strip())
+    return {"text": " — ".join(p for p in parts if p)[:600], "code": code,
+            "path": path}
+
+
+def source_path(details: Any) -> str:
+    """Path of a data source as in connections and gateway logs.
+
+    Power BI returns connectionDetails as {"server", "database"} or
+    {"path"} / {"url"}; connections and the gateway use "server;database"
+    or the path / url.
+    """
+    if isinstance(details, str):
+        try:
+            details = json.loads(details)
+        except ValueError:
+            return details
+    if not isinstance(details, dict):
+        return ""
+    if details.get("path"):
+        return str(details["path"])
+    if details.get("server"):
+        db = details.get("database")
+        return f"{details['server']};{db}" if db else str(details["server"])
+    if details.get("url"):
+        return str(details["url"])
+    return ";".join(str(v) for v in details.values() if v)
+
+
 # --------------------------------------------------------------- Fabric
 
 class Fabric:
@@ -578,6 +666,75 @@ class Fabric:
         self._call("POST", f"/groups/{ws}/datasets/{model}/refreshes",
                    {"notifyOption": "MailOnFailure"}, audience="pbi")
 
+    # -- inventory: connections, models, dataflows (read only)
+    def connections(self) -> list[dict]:
+        """All connections the user has a role on (Fabric API)."""
+        return self._paged("/connections")
+
+    def gateways(self) -> dict[str, str]:
+        """{gateway id: name} of the gateways the user administers."""
+        _, _, data = self._call("GET", "/gateways", audience="pbi")
+        return {str(g.get("id", "")).lower(): g.get("name", "")
+                for g in (data or {}).get("value") or []}
+
+    @staticmethod
+    def _group(ws: dict) -> str:
+        """Power BI REST prefix of a workspace (My workspace: none)."""
+        if str(ws.get("type", "")).lower() == "personal":
+            return ""
+        return f"/groups/{ws['id']}"
+
+    def datasets(self, ws: dict) -> list[dict]:
+        _, _, data = self._call("GET", self._group(ws) + "/datasets",
+                                audience="pbi")
+        return (data or {}).get("value") or []
+
+    def dataflows(self, ws: dict) -> list[dict]:
+        if not self._group(ws):
+            return []
+        _, _, data = self._call("GET", self._group(ws) + "/dataflows",
+                                audience="pbi")
+        return (data or {}).get("value") or []
+
+    def item_sources(self, ws: dict, kind: str, item: str) -> list[dict]:
+        """Data sources of a dataset or dataflow: [{type, path, ...}]."""
+        coll = "datasets" if kind == "model" else "dataflows"
+        _, _, data = self._call(
+            "GET", f"{self._group(ws)}/{coll}/{item}/datasources",
+            audience="pbi")
+        return [{"type": d.get("datasourceType") or "",
+                 "path": source_path(d.get("connectionDetails")),
+                 "datasource_id": str(d.get("datasourceId") or "").lower(),
+                 "gateway_id": str(d.get("gatewayId") or "").lower()}
+                for d in (data or {}).get("value") or []]
+
+    def refresh_history(self, ws: dict, model: str,
+                        top: int = 10) -> dict:
+        """Last refresh and last successful one of a dataset."""
+        _, _, data = self._call(
+            "GET", f"{self._group(ws)}/datasets/{model}/refreshes?$top={top}",
+            audience="pbi")
+        rows = (data or {}).get("value") or []
+        return _history(rows, "serviceExceptionJson")
+
+    def dataflow_history(self, ws: dict, flow: str) -> dict:
+        _, _, data = self._call(
+            "GET", f"{self._group(ws)}/dataflows/{flow}/transactions",
+            audience="pbi")
+        rows = ((data or {}).get("value") or [])[:10]
+        return _history(rows, "")
+
+    def schedule(self, ws: dict, model: str) -> Optional[dict]:
+        _, _, data = self._call(
+            "GET", f"{self._group(ws)}/datasets/{model}/refreshSchedule",
+            audience="pbi")
+        if not isinstance(data, dict):
+            return None
+        return {"enabled": bool(data.get("enabled")),
+                "days": data.get("days") or [],
+                "times": data.get("times") or [],
+                "tz": data.get("localTimeZoneId", "")}
+
     def last_refresh(self, ws: str, model: str) -> Optional[dict]:
         _, _, data = self._call(
             "GET", f"/groups/{ws}/datasets/{model}/refreshes?$top=1",
@@ -586,17 +743,27 @@ class Fabric:
         if not rows:
             return None
         row = rows[0]
-        error = ""
-        if row.get("serviceExceptionJson"):
-            try:
-                exc = json.loads(row["serviceExceptionJson"])
-                error = str(exc.get("errorDescription")
-                            or exc.get("errorCode") or "")
-            except ValueError:
-                error = str(row["serviceExceptionJson"])[:300]
+        error = _refresh_error(row.get("serviceExceptionJson"))["text"]
         return {"status": row.get("status"), "start": row.get("startTime"),
                 "end": row.get("endTime"), "type": row.get("refreshType"),
                 "error": error[:400]}
+
+
+def _history(rows: list[dict], exc_key: str) -> dict:
+    """{"last": {...}, "last_ok": end time} of a refresh history."""
+    def one(row: dict) -> dict:
+        err = (_refresh_error(row.get(exc_key)) if exc_key
+               else {"text": "", "code": "", "path": ""})
+        return {"status": row.get("status"), "start": row.get("startTime"),
+                "end": row.get("endTime"), "type": row.get("refreshType"),
+                "error": err["text"], "error_code": err["code"],
+                "error_path": err["path"]}
+    out: dict = {"last": one(rows[0]) if rows else None, "last_ok": None}
+    for row in rows:
+        if str(row.get("status", "")).lower() in ("completed", "success"):
+            out["last_ok"] = row.get("endTime")
+            break
+    return out
 
 
 def _encode(parts: dict) -> list[dict]:
