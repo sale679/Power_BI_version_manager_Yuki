@@ -1162,8 +1162,9 @@ async function diffModal(r, e) {
     try {
       const res = await api("pbi_download", { report: r, env: e, confirm_prod: true, units: ids || [] });
       closeModal();
-      toast(`${ids ? `Перенесено изменений: ${res.units}` : "Скачано из Service"} в ${e}; прежняя папка — ${res.backup ? "в бэкапе" : "в архиве"}. Зафиксируйте версию.`);
-      load();
+      toast(`${ids ? `Перенесено изменений: ${res.units}` : "Скачано из Service"} в ${e}; прежняя папка — ${res.backup ? "в бэкапе" : "в архиве"}. Зафиксируйте версию — потом её можно скопировать в другие среды.`);
+      await load();
+      fixModal(r, e);
     } catch (err) {
       if (!err.silent) { toast(errText(err), true); diffModal(r, e); }
     }
@@ -2857,8 +2858,14 @@ function fixModal(rid, env) {
 function copyModal(rid, fromEnv) {
   const r = S.reports.find(x => x.id === rid);
   const sources = S.envs.filter(e => r.instances[e.code] && r.instances[e.code].version);
+  // Copies with changes but no version cannot be a source yet: offer to fix them.
+  const pending = S.envs.filter(e => r.instances[e.code] && !r.instances[e.code].version
+    && ["changed", "new"].includes(r.instances[e.code].status));
+  const pendingHtml = pending.length ? `<div class="alert info" style="margin-top:8px">${pending.map(e =>
+    `${envTag(e.code)} ${r.instances[e.code].status === "changed" ? "изменён" : "новая копия"}, без версии — копировать оттуда можно после фиксации.
+      <button class="btn sm" data-act="fix" data-r="${esc(r.id)}" data-e="${e.code}" style="margin-left:6px">${ICON.tag}Зафиксировать ${e.code}…</button>`).join("<br>")}</div>` : "";
   if (!sources.length) {
-    openModal(`<h3>Копировать — ${esc(r.name)}</h3><p class="lead">Нет копии с зафиксированной версией. Сначала нажмите «Зафиксировать» в нужной среде.</p>
+    openModal(`<h3>Копировать — ${esc(r.name)}</h3><p class="lead">Нет копии с зафиксированной версией. Сначала нажмите «Зафиксировать» в нужной среде.</p>${pendingHtml}
       <div class="foot"><button class="btn" id="cNo">Понятно</button></div>`);
     $("#cNo").onclick = closeModal;
     return;
@@ -2874,7 +2881,8 @@ function copyModal(rid, fromEnv) {
     openModal(`<h3>Копировать — ${esc(r.name)}</h3>
       <p class="lead">Отметьте, куда положить версию. Прежняя копия уйдёт в архив, имя сервера внутри поставится само.</p>
       <div class="field"><label>Откуда</label><select id="cSrc">${sources.map(e =>
-        `<option value="${e.code}" ${e.code === src.code ? "selected" : ""}>${e.code} — ${esc(e.title)} · v${esc(r.instances[e.code].version)}</option>`).join("")}</select></div>
+        `<option value="${e.code}" ${e.code === src.code ? "selected" : ""}>${e.code} — ${esc(e.title)} · v${esc(r.instances[e.code].version)}</option>`).join("")}${pending.map(e =>
+        `<option disabled>${e.code} — ${esc(e.title)} · без версии (сначала зафиксируйте)</option>`).join("")}</select>${pendingHtml}</div>
       <div class="field"><label>Куда</label>${targets.map(e => {
         const t = r.instances[e.code];
         const cur = !t ? "нет копии" : !t.exists ? "папка не найдена" : t.version ? "v" + t.version : (t.status === "changed" ? "изменён, без версии" : "без версии");
