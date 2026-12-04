@@ -2772,7 +2772,8 @@ def _check_one(rid: str, env: str, item: Optional[dict] = None) -> dict:
     remote_hash = pbi.content_hash(remote)
 
     # Which version is it: compare with every local copy of the report.
-    found, diff = None, None
+    # Each environment sharing the service report gets its own diff.
+    found, diffs = None, {}
     for env2, rel in insts.items():
         if env2 not in ENVS or not ENVS[env2]["root"]:
             continue
@@ -2788,8 +2789,8 @@ def _check_one(rid: str, env: str, item: Optional[dict] = None) -> dict:
                     if v["hash"] == digest), None)
         if chash == remote_hash and ver and found is None:
             found = ver
-        if env2 == env and chash != remote_hash:
-            diff = pbi.diff_maps(cmap, remote)
+        if chash != remote_hash:
+            diffs[env2] = pbi.diff_maps(cmap, remote)
     pub = entry.get("published") or {}
     if found is None and pub.get("hash") == remote_hash:
         found = pub.get("version")
@@ -2799,15 +2800,118 @@ def _check_one(rid: str, env: str, item: Optional[dict] = None) -> dict:
     except pbi.PbiError as exc:
         refresh = {"status": "unknown", "error": exc.code}
     check = {"date": now_iso(), "hash": remote_hash, "version": found,
-             "server": pbi.read_param(model, SERVER_RE), "diff": diff,
+             "server": pbi.read_param(model, SERVER_RE),
              "refresh": refresh, "error": None}
     with LOCK:
         reg = load_registry()
-        for other in reg["service"].get(rid, {}).values():
+        for env2, other in reg["service"].get(rid, {}).items():
             if other.get("report_id") == entry["report_id"]:
-                other["check"] = check
+                other["check"] = dict(check, diff=diffs.get(env2))
         save_registry(reg)
-    return {"version": found, "same": diff is None}
+    return {"version": found, "same": env not in diffs}
+
+
+def _service_definition(rid: str, env: str) -> tuple[dict, dict, dict]:
+    """(report, registry entry, (model files, report files)) from the
+    service for the linked copy of an environment."""
+    with LOCK:
+        reg = load_registry()
+        rep = find_report(reg, rid)
+        entry = dict(_entry(reg, rid, env))
+    if not entry.get("report_id") or not entry.get("model_id"):
+        raise AppError("pbi_not_linked", report=rep["name"], env=env)
+    ws = entry["workspace_id"]
+    model = FAB.get_definition(ws, "SemanticModel", entry["model_id"])
+    report = FAB.get_definition(ws, "Report", entry["report_id"])
+    return rep, entry, (model, report)
+
+
+def act_pbi_diff(body: dict) -> dict:
+    """Line by line: what the service copy has that the folder has not."""
+    rid, env = str(body["report"]), str(body["env"])
+    AUTH.token()
+    rep, entry, remote = _service_definition(rid, env)
+    path = _instance_path(rep, env)
+    model, report, _ = pbi.local_snapshot(path, SERVER_RE)
+    files = pbi.file_diffs((model, report), remote, SERVER_RE)
+    web = any(k.lower().endswith("model.tmdl")
+              and b"WebModelingEdit" in v for k, v in remote[0].items())
+    return {"files": files, "path": str(path),
+            "workspace": entry.get("workspace"),
+            "server": pbi.read_param(remote[0], SERVER_RE),
+            "want_server": ENVS[env]["server"] or None,
+            "web_edit": web}
+
+
+def act_pbi_download(body: dict) -> dict:
+    """Replace the folder of an environment with the service copy.
+
+    The old folder goes to the archive (or a backup next to it), as on a
+    copy between environments; the new content is not a version yet.
+    """
+    rid, env = str(body["report"]), str(body["env"])
+    if ENVS[env]["prod"] and not body.get("confirm_prod"):
+        raise AppError("pbi_prod_confirm", env=env)
+    AUTH.token()
+    rep, entry, remote = _service_definition(rid, env)
+    with LOCK:
+        reg = load_registry()
+        rep = find_report(reg, rid)
+        old = _instance_path(rep, env)
+        _ensure_closed(old, bool(body.get("force")))
+        root = env_root(env)
+        tmp = root / f"{TMP_PREFIX}{stamp()}"
+        try:
+            shutil.copytree(old, tmp, ignore=_ignore_foreign(old))
+            model_dir, report_dir = pbi.project_items(tmp)
+            pbi.apply_definition(model_dir, report_dir, remote)
+            if ENVS[env]["server"]:
+                write_server(tmp, ENVS[env]["server"])
+            _, _, cmap = pbi.local_snapshot(tmp, SERVER_RE)
+            want = pbi.content_hash(pbi.content_map(*remote, SERVER_RE))
+            if pbi.content_hash(cmap) != want:
+                raise AppError("verify_failed", env=env)
+        except (AppError, pbi.PbiError):
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        except OSError as exc:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise AppError("copy_failed", env=env, detail=str(exc)) from exc
+        backup = bool(ENVS[env].get("backup"))
+        archived = (_backup_path(old) if backup else
+                    archive_base(env) / rep["id"] / env
+                    / f"{stamp()} {old.name}")
+        archived.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.move(str(old), str(archived))
+            if backup:
+                os.utime(archived)
+        except OSError as exc:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise AppError("archive_failed", path=str(old),
+                           detail=str(exc)) from exc
+        try:
+            os.rename(tmp, old)
+        except OSError as exc:
+            if not old.exists():
+                shutil.move(str(archived), str(old))
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise AppError("replace_failed", path=str(old),
+                           detail=str(exc)) from exc
+        if backup:
+            try:
+                _prune_backups(archived.parent, old.name)
+            except OSError as exc:
+                log.warning("backup prune %s failed: %s",
+                            archived.parent, exc)
+        else:
+            _prune_archive(rep["id"], env)
+        journal(reg, "pbi_downloaded", rid, env, path=str(old),
+                workspace=entry.get("workspace"),
+                archived=None if backup else str(archived),
+                backup=str(archived) if backup else None)
+        save_registry(reg)
+    return {"path": str(old), "archived": str(archived), "backup": backup}
 
 
 def _publish_one(task: dict, item: dict) -> dict:
@@ -4776,6 +4880,8 @@ ACTIONS = {
     "pbi_unlink": act_pbi_unlink,
     "pbi_publish": act_pbi_publish,
     "pbi_check": act_pbi_check,
+    "pbi_diff": act_pbi_diff,
+    "pbi_download": act_pbi_download,
     "pbi_job": act_pbi_job,
     "pbi_apps": act_pbi_apps,
     "fix_version": act_fix_version,

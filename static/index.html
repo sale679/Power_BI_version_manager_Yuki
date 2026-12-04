@@ -168,6 +168,13 @@ h1 { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: -.01em; }
 .svcline .sv-ok { color: var(--ok); font-weight: 600; } .svcline .sv-old { color: var(--old); font-weight: 600; }
 .svcline .sv-chg { color: var(--chg); font-weight: 600; } .svcline .sv-bad { color: var(--bad); font-weight: 600; }
 .svcline .tools { margin-top: 5px; }
+.dfile { border: 1px solid var(--line); border-radius: 8px; margin: 6px 0; }
+.dfile > summary { cursor: pointer; padding: 6px 10px; font-size: 13px; }
+.dfile > summary .muted { font-size: 12px; }
+.dpre { margin: 0; padding: 8px 10px; max-height: 420px; overflow: auto; font: 12px/1.45 Consolas, monospace; white-space: pre; border-top: 1px solid var(--line); }
+.dpre .da { color: var(--ok); background: color-mix(in srgb, var(--ok) 10%, transparent); display: block; }
+.dpre .dd { color: var(--bad); background: color-mix(in srgb, var(--bad) 10%, transparent); display: block; }
+.dpre .dh { color: var(--muted); display: block; margin-top: 4px; }
 .devcode { font: 700 30px Consolas, monospace; letter-spacing: 4px; text-align: center; padding: 14px; border: 1px dashed var(--line); border-radius: 12px; margin: 10px 0; user-select: all; }
 .jobrow { display: flex; gap: 10px; align-items: flex-start; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
 .jobrow .st { width: 18px; flex: none; text-align: center; }
@@ -906,6 +913,7 @@ function svcLine(r, e, i) {
     <div class="tools">
       ${canPub ? `<button class="ibtn ${st.differs ? "hl" : ""}" data-act="pbipub" ${id} title="Опубликовать v${esc(i.version)} в «${esc(s.workspace)}»">Опубликовать</button>` : ""}
       <button class="ibtn" data-act="pbicheck" ${id} title="Прочитать из Service и сравнить по содержимому">Сверить</button>
+      ${st.differs && c.hash && !c.error ? `<button class="ibtn" data-act="pbidiff" ${id} title="Построчно: чем копия в Service отличается от этой папки; можно скачать её сюда">Отличия</button>` : ""}
       <a class="ibtn" target="_blank" rel="noopener" href="https://app.powerbi.com/groups/${esc(s.workspace_id)}/reports/${esc(s.report_id)}" title="Открыть отчёт в Power BI Service">${ICON.open}</a>
       <button class="ibtn" data-act="pbilink" ${id} title="Перепривязать или отвязать">${ICON.pen}</button>
     </div></div>`;
@@ -1076,6 +1084,77 @@ function publishModal(env, only) {
       const res = await api("pbi_publish", { tasks, refresh: $("#uRef").checked, confirm_prod: $("#uProd").checked });
       jobModal(res.job, ev);
     } catch (e) { $("#uGo").disabled = false; if (!e.silent) toast(errText(e), true); }
+  };
+}
+
+/* What the service copy has that the folder has not, line by line:
+   "-" as in the folder, "+" as in Service. From here the service copy
+   can be downloaded into the folder (the old one goes to the archive). */
+const DIFF_KIND = { differ: "отличается", only_local: "есть только в папке", only_service: "есть только в Service" };
+function diffArea(key) {
+  const k = key.replace(/^model\/(definition\/)?/, "").replace(/^report\/(definition\/)?/, "");
+  if (key.startsWith("model/")) {
+    if (/^tables\//.test(k)) return ["Модель — таблицы и меры", k.replace(/^tables\//, "").replace(/\.tmdl$/, "")];
+    return ["Модель — общее", k];
+  }
+  const pg = k.match(/^pages\/([^/]+)\/(page\.json|visuals\/([^/]+)\/)/);
+  if (pg) return ["Отчёт — страницы и визуалы", pg[3] ? `страница ${pg[1].slice(0, 8)} · визуал ${pg[3].slice(0, 8)}` : `страница ${pg[1].slice(0, 8)}`];
+  return ["Отчёт — общее", k];
+}
+function diffHtml(text) {
+  return text.split("\n").map(l => {
+    const cls = l.startsWith("@@") ? "dh" : l.startsWith("+") ? "da" : l.startsWith("-") ? "dd" : "";
+    return cls ? `<span class="${cls}">${esc(l)}</span>` : esc(l) + "\n";
+  }).join("");
+}
+async function diffModal(r, e) {
+  const title = `${envTag(e)} ${esc(repName(r))} — отличия от Power BI`;
+  openModal(`<h3>${title}</h3><p class="lead">Читаю из Service и сравниваю с папкой…</p>`, true);
+  let d;
+  try { d = await api("pbi_diff", { report: r, env: e }); }
+  catch (err) {
+    if (err.silent) return;
+    openModal(`<h3>${title}</h3><p class="lead" style="color:var(--bad)">${esc(errText(err))}</p><div class="foot"><button class="btn" id="dNo">Закрыть</button></div>`, true);
+    $("#dNo").onclick = closeModal; return;
+  }
+  const groups = new Map();
+  for (const f of d.files) {
+    const [g, name] = diffArea(f.key);
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g).push({ ...f, name });
+  }
+  const order = ["Модель — таблицы и меры", "Модель — общее", "Отчёт — страницы и визуалы", "Отчёт — общее"];
+  const body = order.filter(g => groups.has(g)).map(g => `<h4 style="margin:14px 0 4px">${g} (${groups.get(g).length})</h4>` +
+    groups.get(g).map(f => `<details class="dfile"${d.files.length <= 3 ? " open" : ""}><summary><b>${esc(f.name)}</b> <span class="muted">— ${DIFF_KIND[f.kind]}</span></summary>
+      <pre class="dpre">${diffHtml(f.diff)}${f.cut ? `<span class="dh">… ещё ${f.cut} строк</span>` : ""}</pre></details>`).join("")).join("");
+  const envObj = S.envs.find(x => x.code === e) || {};
+  const srvWarn = d.want_server && d.server && d.server !== d.want_server
+    ? `<div class="alert info" style="margin-top:10px">В модели в Service сервер <b>${esc(d.server)}</b>, у среды ${esc(e)} — <b>${esc(d.want_server)}</b>. При скачивании в папку будет записан сервер среды.</div>` : "";
+  openModal(`<h3>${title}</h3>
+    <p class="lead">${d.files.length ? `Отличается файлов: <b>${d.files.length}</b>. Строки <span style="color:var(--bad)">−</span> — как в папке, <span style="color:var(--ok)">+</span> — как в Service «${esc(d.workspace || "")}».
+      Данные (обновление) не сравниваются — только модель (меры, таблицы, запросы) и оформление отчёта.` : "Отличий нет — в Service то же содержимое, что в папке."}
+      <br><span class="muted">${esc(d.path)}</span></p>
+    ${d.web_edit && d.files.some(f => f.key.startsWith("model/")) ? `<div class="alert info">Модель в Service правили прямо в браузере (веб-редактирование модели) — этих правок нет ни в одной папке, пока их не скачать.</div>` : ""}
+    ${srvWarn}${body}
+    <div class="foot"><button class="btn" id="dNo">Закрыть</button>
+      ${d.files.length ? `<button class="btn primary" id="dGet" title="Заменить содержимое папки копией из Service; прежняя папка уйдёт в архив">Скачать из Service в ${esc(e)}…</button>` : ""}</div>`, true);
+  $("#dNo").onclick = closeModal;
+  if (!d.files.length) return;
+  $("#dGet").onclick = async () => {
+    const ok = await confirmBox("Скачать из Service",
+      `${envTag(e)} <b>${esc(repName(r))}</b>: содержимое папки заменится копией из Power BI «${esc(d.workspace || "")}».<br>
+      Прежняя папка — ${envObj.backup ? "в бэкап рядом с ней" : "в архив программы"}; настройки Desktop, вкладки DAX-запросов и схема модели останутся из папки.
+      <br><br>После этого папка будет «изменена» — зафиксируйте её как новую версию.${envObj.prod ? "<br><br><b>Это рабочий прод.</b>" : ""}`, "Скачать");
+    if (!ok) return diffModal(r, e);
+    openModal(`<h3>${title}</h3><p class="lead">Скачиваю из Service…</p>`, true);
+    try {
+      const res = await api("pbi_download", { report: r, env: e, confirm_prod: true });
+      closeModal();
+      toast(`Скачано из Service в ${e}${res.backup ? "; прежняя папка — в бэкапе" : "; прежняя папка — в архиве"}. Зафиксируйте версию.`);
+      load();
+    } catch (err) {
+      if (!err.silent) { toast(errText(err), true); diffModal(r, e); }
+    }
   };
 }
 
@@ -2639,6 +2718,7 @@ const J = {
   version_fixed: d => `Зафиксирована версия <b>v${esc(d.version)}</b>${d.comment ? ` — ${esc(d.comment)}` : ""}`,
   version_reused: d => `Папка приведена к версии <b>v${esc(d.version)}</b>`,
   renamed: d => `Папка переименована под <b>v${esc(d.version)}</b>`,
+  pbi_downloaded: d => `Скачана из Power BI «${esc(d.workspace || "")}» — папка заменена копией из Service${d.backup ? `; бэкап прежней — «${esc(d.backup.split("\\").pop())}»` : d.archived ? "; прежняя копия — в архиве" : ""}`,
   copied: d => `Скопирована <b>v${esc(d.version)}</b>${d.backup ? `; бэкап прежней копии — «${esc(d.backup.split("\\").pop())}»` : d.archived ? "; прежняя копия — в архиве" : ""}${(d.pruned || []).length ? `; удалено старых бэкапов: ${d.pruned.length}` : ""}`,
   server: d => `Сервер: ${esc(d.old)} → <b>${esc(d.new)}</b>`,
   linked: d => `Привязана папка ${esc(d.rel)}`,
@@ -3189,6 +3269,7 @@ document.addEventListener("click", async ev => {
     if (act === "pbipub") return publishModal(e, r);
     if (act === "pbienvpub") return publishModal(e, null);
     if (act === "pbicheck") return runCheck({ report: r, env: e });
+    if (act === "pbidiff") return diffModal(r, e);
     if (act === "pbienvcheck") return runCheck({ env: e });
     if (act === "dwhrefresh") {
       b.classList.add("s-wait");

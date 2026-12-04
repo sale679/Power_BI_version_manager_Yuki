@@ -325,6 +325,68 @@ class NormalizeTest(unittest.TestCase):
             pbi.content_map(service_model, no_logo, srv),
             pbi.content_map(service_model, service_report, srv))
 
+    def test_service_side_noise_not_compared(self) -> None:
+        # DAX query tabs, the schema version the service upgrades and the
+        # PBI_ProTooling annotation are not differences.
+        srv = rm.SERVER_RE
+        local_model = {
+            "definition/model.tmdl":
+                b'model M\n\nannotation PBI_ProTooling = ["DevMode"]\n',
+            "DAXQueries/q1.dax": b"EVALUATE {1}"}
+        local_report = {"definition/pages/p/page.json":
+                        b'{"$schema": "x/2.0.0/schema.json", "name": "p"}'}
+        service_model = {"definition/model.tmdl":
+                         b'model M\n\nannotation PBI_ProTooling = '
+                         b'["DevMode","WebModelingEdit"]\n'}
+        service_report = {"definition/pages/p/page.json":
+                          b'{"$schema": "x/2.1.0/schema.json", "name": "p"}'}
+        self.assertEqual(
+            pbi.content_map(local_model, local_report, srv),
+            pbi.content_map(service_model, service_report, srv))
+        self.assertEqual(pbi.file_diffs((local_model, local_report),
+                                        (service_model, service_report),
+                                        srv), [])
+
+    def test_file_diffs_and_apply_definition(self) -> None:
+        srv = rm.SERVER_RE
+        local = ({"definition/tables/t.tmdl": b"table t\n\tmeasure m = 1\n",
+                  "DAXQueries/q.dax": b"EVALUATE {1}"},
+                 {"definition/pages/pages.json": b'{"pageOrder": ["a"]}',
+                  "definition/pages/a/page.json": b'{"name": "a"}',
+                  "definition/pages/old/page.json": b'{"name": "old"}',
+                  "definition.pbir": b'{"byPath": "../M.SemanticModel"}'})
+        remote = ({"definition/tables/t.tmdl": b"table t\n\tmeasure m = 2\n"},
+                  {"definition/pages/pages.json": b'{"pageOrder": ["a", "b"]}',
+                   "definition/pages/a/page.json": b'{"name": "a"}',
+                   "definition/pages/b/page.json": b'{"name": "b"}',
+                   "definition.pbir": b'{"byConnection": {}}'})
+        diffs = {d["key"]: d for d in pbi.file_diffs(local, remote, srv)}
+        self.assertEqual(diffs["model/definition/tables/t.tmdl"]["kind"],
+                         "differ")
+        self.assertIn("+\tmeasure m = 2",
+                      diffs["model/definition/tables/t.tmdl"]["diff"])
+        self.assertEqual(diffs["report/definition/pages/b/page.json"]["kind"],
+                         "only_service")
+        self.assertEqual(
+            diffs["report/definition/pages/old/page.json"]["kind"],
+            "only_local")
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir, report_dir = Path(tmp, "M"), Path(tmp, "R")
+            for folder, files in ((model_dir, local[0]),
+                                  (report_dir, local[1])):
+                for rel, data in files.items():
+                    (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (folder / rel).write_bytes(data)
+            pbi.apply_definition(model_dir, report_dir, remote)
+            got = (pbi.item_files(model_dir), pbi.item_files(report_dir))
+            self.assertEqual(pbi.content_map(*got, srv),
+                             pbi.content_map(*remote, srv))
+            # Local-only files stay: the binding and the DAX query tabs.
+            self.assertEqual(got[1]["definition.pbir"],
+                             local[1]["definition.pbir"])
+            self.assertIn("DAXQueries/q.dax", got[0])
+            self.assertFalse((report_dir / "definition/pages/old").exists())
+
 
 class AppTargetsTest(unittest.TestCase):
     """App is stale when published into after its last update."""

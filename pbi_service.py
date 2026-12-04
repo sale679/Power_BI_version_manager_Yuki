@@ -19,6 +19,7 @@ page masked) and hashed.
 
 import base64
 import ctypes
+import difflib
 import hashlib
 import json
 import logging
@@ -997,10 +998,17 @@ def report_pbir(model_id: str) -> bytes:
 
 # ---------------------------------------------------- content compare
 
+# JSON keys that change without a change of the report: the open page,
+# and the schema version (the service upgrades it on its own saves).
+NOISE_KEYS = ("activePageName", "$schema")
+# model.tmdl annotation listing the tools a model was edited with.
+_PROTOOLING_RE = re.compile(r"(?m)^annotation PBI_ProTooling = .*\n?")
+
+
 def _canon_json(obj: Any) -> Any:
     if isinstance(obj, dict):
         return {k: _canon_json(v) for k, v in obj.items()
-                if k != "activePageName"}
+                if k not in NOISE_KEYS}
     if isinstance(obj, list):
         return [_canon_json(v) for v in obj]
     return obj
@@ -1022,6 +1030,8 @@ def normalize(path: str, data: bytes, server_re: re.Pattern) -> bytes:
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         if low.endswith("expressions.tmdl"):
             text = server_re.sub(r"\1<server>\3", text)
+        if low.endswith("model.tmdl"):
+            text = _PROTOOLING_RE.sub("", text)
         lines = [ln.rstrip() for ln in text.split("\n")]
         while lines and not lines[-1]:
             lines.pop()
@@ -1063,22 +1073,108 @@ def content_map(model: dict, report: dict,
     out = {}
     for prefix, files in (("model", model), ("report", report)):
         for path, data in files.items():
-            name = path.rsplit("/", 1)[-1]
-            low = path.lower()
-            if name in SKIP_FILES or (prefix == "report"
-                                      and path == "definition.pbir"):
-                continue
-            if path.split("/", 1)[0] in SKIP_DIRS:
-                continue
-            if prefix == "model" and low == "diagramlayout.json":
-                continue
-            if (prefix == "report" and used is not None
-                    and low.startswith("staticresources/")
-                    and low not in used):
-                continue
-            out[f"{prefix}/{path.lower()}"] = hashlib.sha256(
-                normalize(path, data, server_re)).hexdigest()
+            if comparable(prefix, path, used):
+                out[f"{prefix}/{path.lower()}"] = hashlib.sha256(
+                    normalize(path, data, server_re)).hexdigest()
     return out
+
+
+def comparable(prefix: str, path: str, used: Optional[set]) -> bool:
+    """Whether a definition file takes part in the comparison.
+
+    Not compared: Desktop-local files, the report binding, the model
+    diagram layout, the DAX query view tabs (DAXQueries) and images the
+    report does not register - the service keeps none of them.
+    """
+    name = path.rsplit("/", 1)[-1]
+    low = path.lower()
+    if name in SKIP_FILES or path.split("/", 1)[0] in SKIP_DIRS:
+        return False
+    if prefix == "report":
+        if low == "definition.pbir":
+            return False
+        return not (used is not None and low.startswith("staticresources/")
+                    and low not in used)
+    return low != "diagramlayout.json" and not low.startswith("daxqueries/")
+
+
+def _diff_lines(path: str, data: Optional[bytes],
+                server_re: re.Pattern) -> list[str]:
+    """Normalised text of a file, one JSON key per line."""
+    if data is None:
+        return []
+    if path.lower().endswith((".json", ".pbism", ".pbir")):
+        try:
+            obj = json.loads(data.decode("utf-8-sig"))
+            return json.dumps(_canon_json(obj), ensure_ascii=False,
+                              indent=1, sort_keys=True).split("\n")
+        except ValueError:
+            pass
+    text = normalize(path, data, server_re)
+    if b"\0" in text[:4096]:
+        return [f"(двоичный файл, {len(data)} байт)"]
+    return text.decode("utf-8", "replace").split("\n")
+
+
+def file_diffs(local: tuple[dict, dict], remote: tuple[dict, dict],
+               server_re: re.Pattern, max_lines: int = 400) -> list[dict]:
+    """Line diffs of the compared files: local (-) against service (+).
+
+    local, remote = (model files, report files). Returns
+    [{"key", "kind": "differ"|"only_local"|"only_service", "diff",
+    "cut"}] for the files whose normalised content differs.
+    """
+    lmap = content_map(local[0], local[1], server_re)
+    rmap = content_map(remote[0], remote[1], server_re)
+    index = []
+    for side in (local, remote):
+        idx = {}
+        for prefix, files in (("model", side[0]), ("report", side[1])):
+            for path, data in files.items():
+                idx[f"{prefix}/{path.lower()}"] = (path, data)
+        index.append(idx)
+    out = []
+    for key in sorted(set(lmap) | set(rmap)):
+        if lmap.get(key) == rmap.get(key):
+            continue
+        lpath, ldata = index[0].get(key, (None, None))
+        rpath, rdata = index[1].get(key, (None, None))
+        kind = ("differ" if key in lmap and key in rmap
+                else "only_local" if key in lmap else "only_service")
+        name = lpath or rpath
+        lines = list(difflib.unified_diff(
+            _diff_lines(name, ldata if key in lmap else None, server_re),
+            _diff_lines(name, rdata if key in rmap else None, server_re),
+            n=2, lineterm=""))[2:]
+        out.append({"key": key, "kind": kind,
+                    "diff": "\n".join(lines[:max_lines]),
+                    "cut": max(0, len(lines) - max_lines)})
+    return out
+
+
+def apply_definition(model_dir: Path, report_dir: Path,
+                     remote: tuple[dict, dict]) -> None:
+    """Make a local project hold the service definition.
+
+    Compared files are replaced by the service ones (and removed when
+    the service has none); the rest - Desktop settings, the report
+    binding, the diagram layout, DAX query tabs - stay as they are.
+    """
+    used = _registered_resources(remote[1])
+    for folder, prefix, files in ((model_dir, "model", remote[0]),
+                                  (report_dir, "report", remote[1])):
+        wanted = {p.lower(): p for p in files if comparable(prefix, p, used)}
+        for rel in item_files(folder):
+            if comparable(prefix, rel, used) and rel.lower() not in wanted:
+                (folder / rel).unlink()
+        for rel in wanted.values():
+            target = folder / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(files[rel])
+        for sub in sorted((d for d in folder.rglob("*") if d.is_dir()),
+                          key=lambda d: len(d.parts), reverse=True):
+            if not any(sub.iterdir()):
+                sub.rmdir()
 
 
 def content_hash(cmap: dict[str, str]) -> str:
