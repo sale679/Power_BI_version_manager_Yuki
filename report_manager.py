@@ -2833,10 +2833,12 @@ def act_pbi_diff(body: dict) -> dict:
     rep, entry, remote = _service_definition(rid, env)
     path = _instance_path(rep, env)
     model, report, _ = pbi.local_snapshot(path, SERVER_RE)
-    files = pbi.file_diffs((model, report), remote, SERVER_RE)
+    units = pbi.diff_units((model, report), remote, SERVER_RE)
+    for unit in units:
+        unit["label"] = pbi.unit_label(unit["item"])
     web = any(k.lower().endswith("model.tmdl")
               and b"WebModelingEdit" in v for k, v in remote[0].items())
-    return {"files": files, "path": str(path),
+    return {"units": units, "path": str(path),
             "workspace": entry.get("workspace"),
             "server": pbi.read_param(remote[0], SERVER_RE),
             "want_server": ENVS[env]["server"] or None,
@@ -2844,12 +2846,15 @@ def act_pbi_diff(body: dict) -> dict:
 
 
 def act_pbi_download(body: dict) -> dict:
-    """Replace the folder of an environment with the service copy.
+    """Replace the folder of an environment with the service copy, or
+    take only the chosen differences ("units": ids from pbi_diff).
 
     The old folder goes to the archive (or a backup next to it), as on a
     copy between environments; the new content is not a version yet.
     """
     rid, env = str(body["report"]), str(body["env"])
+    units = [str(u) for u in body.get("units") or []]
+    applied: list[str] = []
     if ENVS[env]["prod"] and not body.get("confirm_prod"):
         raise AppError("pbi_prod_confirm", env=env)
     AUTH.token()
@@ -2864,12 +2869,22 @@ def act_pbi_download(body: dict) -> dict:
         try:
             shutil.copytree(old, tmp, ignore=_ignore_foreign(old))
             model_dir, report_dir = pbi.project_items(tmp)
-            pbi.apply_definition(model_dir, report_dir, remote)
+            if units:
+                applied = pbi.apply_units(model_dir, report_dir, remote,
+                                          units, SERVER_RE)
+            else:
+                pbi.apply_definition(model_dir, report_dir, remote)
             if ENVS[env]["server"]:
                 write_server(tmp, ENVS[env]["server"])
-            _, _, cmap = pbi.local_snapshot(tmp, SERVER_RE)
-            want = pbi.content_hash(pbi.content_map(*remote, SERVER_RE))
-            if pbi.content_hash(cmap) != want:
+            model, report, cmap = pbi.local_snapshot(tmp, SERVER_RE)
+            if units:
+                left = {u["id"] for u in pbi.diff_units(
+                    (model, report), remote, SERVER_RE)}
+                ok = not left & set(applied)
+            else:
+                ok = pbi.content_hash(cmap) == pbi.content_hash(
+                    pbi.content_map(*remote, SERVER_RE))
+            if not ok:
                 raise AppError("verify_failed", env=env)
         except (AppError, pbi.PbiError):
             shutil.rmtree(tmp, ignore_errors=True)
@@ -2908,10 +2923,12 @@ def act_pbi_download(body: dict) -> dict:
             _prune_archive(rep["id"], env)
         journal(reg, "pbi_downloaded", rid, env, path=str(old),
                 workspace=entry.get("workspace"),
+                units=len(applied) if units else None,
                 archived=None if backup else str(archived),
                 backup=str(archived) if backup else None)
         save_registry(reg)
-    return {"path": str(old), "archived": str(archived), "backup": backup}
+    return {"path": str(old), "archived": str(archived), "backup": backup,
+            "units": len(applied) if units else None}
 
 
 def _publish_one(task: dict, item: dict) -> dict:
@@ -3638,7 +3655,7 @@ def inventory_brief() -> dict:
                     and not set_aside(m) and m["id"] not in old:
                 failed += 1
         failed += sum(1 for h in d.get("hidden_models", [])
-                      if (h.get("refresh") or {}).get("last_failed"))
+                      if hidden_failed(h))
         _BRIEF.update(mtime=mtime, data={
             "date": d.get("date"),
             "unused": sum(1 for c in d.get("connections", [])
@@ -4517,7 +4534,7 @@ def _tg_ssl():
     return ssl.create_default_context()
 
 
-def send_telegram(text: str) -> None:
+def send_telegram(text: str, reply_markup: str = "") -> None:
     import urllib.parse
     import urllib.request
     token, chat = _tg_credentials()
@@ -4530,10 +4547,14 @@ def send_telegram(text: str) -> None:
         cur = f"{cur}\n\n{block}" if cur else block
     chunks.append(cur)
     ctx = _tg_ssl()
-    for chunk in chunks:
-        data = urllib.parse.urlencode({
-            "chat_id": chat, "text": chunk[:4096],
-            "disable_web_page_preview": "true"}).encode()
+    sends = [(one, i, chunk) for one in _tg_split(chat)
+             for i, chunk in enumerate(chunks)]
+    for one, i, chunk in sends:
+        params = {"chat_id": one, "text": chunk[:4096],
+                  "disable_web_page_preview": "true"}
+        if reply_markup and i == len(chunks) - 1:
+            params["reply_markup"] = reply_markup
+        data = urllib.parse.urlencode(params).encode()
         try:
             with urllib.request.urlopen(urllib.request.Request(url, data),
                                         timeout=20, context=ctx) as resp:
@@ -4745,6 +4766,21 @@ def set_aside(m: dict) -> bool:
     return on_demand(m) or bool(TEST_WS.search(m.get("workspace") or ""))
 
 
+def hidden_failed(h: dict) -> bool:
+    """A model seen only in the gateway log counts as an error only when
+    its last refresh failed, recently, and not in a test workspace - the
+    same rules as for the models Service lists (UI: hiddenBad)."""
+    r = h.get("refresh") or {}
+    if not r.get("last_failed") or TEST_WS.search(h.get("workspace") or ""):
+        return False
+    try:
+        when = datetime.fromisoformat(str(r.get("last_fail"))[:19])
+    except ValueError:
+        return True
+    return (datetime.now(timezone.utc).replace(tzinfo=None) - when).days \
+        <= STALE_DAYS
+
+
 def _notify_safe() -> None:
     try:
         notify_refresh_failures(inventory_data())
@@ -4758,6 +4794,649 @@ def act_tg_test(body: dict) -> dict:
     send_telegram("✅ «Версии отчётов»: уведомления о необновившихся "
                   f"отчётах Power BI подключены (ошибки до {uh:02d}:{um:02d}).")
     return {}
+
+
+# ------------------------------------------- Telegram: menu, /status
+#
+# The app reads the bot's incoming messages (long polling getUpdates) and
+# answers the menu commands (TG_MENU: whole status or one part of it,
+# as a command, a keyboard button or a word) with what the header lamps
+# show; /menu or /start shows the keyboard. Only
+# messages from the configured chat are answered; others are ignored.
+# Nothing else in the project reads this bot's updates. Off with
+# "telegram": {"commands": false} in config.json.
+
+# Menu: (command, button text, description, other words, blocks).
+TG_MENU = [
+    ("status", "📊 Статус", "всё сразу", ("статус", "status"),
+     ("restore", "dbs", "tables", "dwh", "pbi")),
+    ("bases", "🗄 Базы", "Yuki-BI / ZUP-BI и окно restore", ("базы",),
+     ("restore", "dbs")),
+    ("nightly", "🌙 Ночные таблицы", "что к перезапуску и почему",
+     ("ночные", "ночные таблицы"), ("tables",)),
+    ("reports", "📈 Отчёты Power BI", "необновившиеся модели и очередь",
+     ("отчёты", "отчеты"), ("pbi",)),
+    ("dwh", "🏭 DWH", "загрузка DWH и сверка", (), ("dwh",)),
+]
+TG_HELP_CMD = re.compile(
+    r"^\s*(/start|/help|/menu|📋 меню|меню|помощь)(@\w+)?\s*$", re.I)
+
+
+def _tg_command(text: str) -> Optional[tuple]:
+    """Menu entry asked by a message (command, button or word)."""
+    t = text.strip().lower()
+    m = re.match(r"^/(\w+)(@\w+)?$", t)
+    for e in TG_MENU:
+        if (m and m.group(1) == e[0]) or t == e[1].lower() \
+                or t in e[3]:
+            return e
+    return None
+
+
+def _tg_menu() -> list:
+    """Menu entries; DWH only when the app has DWH sources."""
+    return [e for e in TG_MENU if e[0] != "dwh" or CONFIG.get("dwh")]
+
+
+def _tg_keyboard() -> str:
+    """Buttons under the input field: the menu and the whole status."""
+    return json.dumps({"keyboard": [[{"text": "📋 Меню"},
+                                     {"text": "📊 Статус"}]],
+                       "resize_keyboard": True, "is_persistent": True},
+                      ensure_ascii=False)
+
+
+def _tg_help() -> str:
+    return "«Версии отчётов»: «📋 Меню» внизу — кнопки управления.\n" \
+        "Команды:\n" + "\n".join(
+        f"/{e[0]} — {e[2]}" for e in _tg_menu())
+
+
+def _tg_when(stamp_: Any) -> str:
+    when = _utc(str(stamp_ or ""))
+    if when is None:
+        return "—"
+    local = when.astimezone().replace(tzinfo=None)
+    if local.date() == datetime.now().date():
+        return f"сегодня {local:%H:%M}"
+    return f"{local:%d.%m %H:%M}"
+
+
+def _tg_restore_line() -> str:
+    end = _restore_window_end()
+    if end:
+        return f"🔄 Сейчас окно restore Yuki-BI — до {end}"
+    cfg = nightly_cfg()
+    now = datetime.now()
+    half = timedelta(minutes=cfg["window_minutes"])
+    starts = [now.replace(hour=h % 24, minute=0, second=0, microsecond=0)
+              + timedelta(days=d) - half
+              for h in cfg["restore_hours"] for d in (0, 1)]
+    nxt = min(s for s in starts if s > now)
+    mins = int((nxt - now).total_seconds() // 60)
+    return f"🕐 Следующее окно restore — с {nxt:%H:%M} (через " \
+           f"{mins // 60} ч {mins % 60:02d} мин)" if mins >= 60 else \
+           f"⚠ Окно restore через {mins} мин (с {nxt:%H:%M})"
+
+
+def _tg_nightly_check() -> tuple[Optional[dict], list[str]]:
+    """(check, alerts) or (None, lines to show instead)."""
+    n = nightly_state()
+    if not n.get("enabled"):
+        return None, ["Ночные таблицы в программе не настроены"]
+    c = n.get("check") or {}
+    if not c:
+        return None, ["⏳ Базы и ночные таблицы: первая проверка ещё идёт"]
+    if not c.get("ok"):
+        return None, [f"❌ Ночные таблицы: ошибка проверки — "
+                      f"{c.get('error', '')}"]
+    return n, []
+
+
+def _tg_db_lines() -> list[str]:
+    n, msg = _tg_nightly_check()
+    if n is None:
+        return msg
+    c = n["check"]
+    alerts = (n.get("alerts") or {}).get("active") or []
+    out = []
+    for d in c.get("dbs") or []:
+        mine = [a for a in alerts
+                if a["key"].startswith("yuki" if d["db"].startswith("Yuki")
+                                       else "zup")]
+        online = d.get("state") == "ONLINE" and d.get("access") == "MULTI_USER"
+        if not online:
+            line = f"🔄 {d['db']}: {d.get('state')} / {d.get('access')}"
+        elif d.get("fresh") and not mine:
+            line = f"✅ {d['db']}: бэкап {_tg_when(d.get('backup'))}"
+        else:
+            line = (f"❌ {d['db']}: "
+                    f"{'' if d.get('fresh') else 'УСТАРЕЛА, '}"
+                    f"бэкап {_tg_when(d.get('backup'))}")
+        out.append(line)
+        out += [f"   ⚠ {a['title']}" for a in mine]
+    return out
+
+
+def _tg_table_lines() -> list[str]:
+    n, msg = _tg_nightly_check()
+    if n is None:
+        return msg
+    c = n["check"]
+    alerts = (n.get("alerts") or {}).get("active") or []
+    out = []
+    run = n.get("run") or {}
+    steps = c.get("steps") or []
+    other = [a for a in alerts if not re.match(r"^(yuki|zup)", a["key"])]
+    if run.get("alive"):
+        all_ = run.get("steps") or []
+        done = sum(1 for s in all_ if s.get("state") in ("ok", "error",
+                                                          "skipped"))
+        out.append(f"🔄 Ночные таблицы: идёт ручной прогон {done}/{len(all_)}")
+    else:
+        wait = sum(1 for s in steps if s.get("status") == "wait")
+        rerun = sum(1 for s in steps if s.get("status") == "rerun")
+        if wait:
+            out.append(f"❌ Ночные таблицы: ждут свежую базу — {wait}")
+        elif rerun:
+            out.append(f"⚠ Ночные таблицы: к перезапуску — {rerun}")
+        elif other:
+            out.append(f"❌ Ночные таблицы: проблем — {len(other)}")
+        else:
+            out.append("✅ Ночные таблицы: все OK")
+    out += [f"   • {s['title']}: {'; '.join(s.get('reasons') or [])}"
+            for s in steps if s.get("status") != "ok"]
+    out += [f"   ⚠ {a['title']}" for a in other]
+    return out
+
+
+def _tg_dwh_lines() -> list[str]:
+    out = []
+    for d in dwh_state():
+        if d["pending"]:
+            out.append(f"⏳ {d['title']}: проверяю…")
+        elif not d["ok"]:
+            out.append(f"❌ {d['title']}: нет связи")
+        elif not d["last_update"]:
+            out.append(f"❌ {d['title']}: нет данных")
+        else:
+            when = _utc(str(d["last_update"]))
+            age = (datetime.now(timezone.utc) - when).total_seconds() / 3600 \
+                if when else 0
+            mark = "🔄" if d["running"] else "❌" if age > d["stale_hours"] \
+                else "⚠" if d["errors"] else "✅"
+            extra = " (идёт загрузка)" if d["running"] else \
+                f" (ошибок: {d['errors']})" if d["errors"] else ""
+            out.append(f"{mark} {d['title']}: {_tg_when(d['last_update'])}"
+                       f"{extra}")
+    if len(dwh_state()) >= 2:
+        c = compare_summary()
+        if c.get("checked"):
+            n = (c.get("schema_diffs") or 0) + (c.get("code_mismatch") or 0)
+            out.append("❌ Сверка DWH: ошибка сверки" if c.get("schema_errors")
+                       else f"⚠ Сверка DWH: расхождений {n}" if n
+                       else "✅ Сверка DWH: совпадает")
+    return out
+
+
+def _tg_pbi_lines() -> list[str]:
+    auth = AUTH.status()
+    out = []
+    if not auth.get("configured"):
+        out.append("❌ Power BI: вход не настроен")
+    elif not auth.get("signed_in"):
+        out.append("⚠ Power BI: нужно войти в программе")
+    d = inventory_data()
+    if not d:
+        return out + ["⏳ Подключения: ещё не проверялись"]
+    old = old_ids(d)
+    bad = []
+    for m in d.get("models", []):
+        last = (m.get("history") or {}).get("last") or {}
+        if str(last.get("status", "")).lower() in ("failed", "error") \
+                and not set_aside(m) and m["id"] not in old:
+            cause, _ = _fail_text(m)
+            bad.append(f"   • «{m['name']}» ({m.get('workspace', '')}), "
+                       f"{_tg_when(last.get('end') or last.get('start'))}"
+                       f" — {cause}")
+    for h in d.get("hidden_models", []):
+        if hidden_failed(h):
+            r = h.get("refresh") or {}
+            bad.append(f"   • модель из журнала шлюза ({h.get('workspace') or '?'}"
+                       f"), {_tg_when(r.get('last_fail'))}")
+    unused = sum(1 for c in d.get("connections", [])
+                 if c.get("status") == "unused")
+    head = f"Подключения (проверено {_tg_when(d.get('date'))}): "
+    if bad:
+        out.append(f"❌ {head}не обновились — {len(bad)}")
+        out += bad[:15] + ([f"   … и ещё {len(bad) - 15}"]
+                           if len(bad) > 15 else [])
+    else:
+        out.append(f"✅ {head}ошибок нет")
+    if unused:
+        out.append(f"   лишних подключений: {unused}")
+    queue = _refresh_queue_ids()
+    if queue:
+        out.append(f"🔄 Обновляются или в очереди: {len(queue)}")
+    return out
+
+
+def _refresh_queue_ids() -> list:
+    with _QUEUE_LOCK:
+        return list(REFRESH_QUEUE) + sorted(_RUNNING)
+
+
+_TG_BLOCKS = {"restore": lambda: [_tg_restore_line()], "dbs": _tg_db_lines,
+              "tables": _tg_table_lines, "dwh": _tg_dwh_lines,
+              "pbi": _tg_pbi_lines}
+
+
+def status_text(blocks: tuple = TG_MENU[0][4], title: str = "Статус") -> str:
+    """Current state as plain text: the header lamps of the app."""
+    head = f"{title} на {datetime.now():%d.%m.%Y %H:%M}"
+    parts = []
+    for key in blocks:
+        try:
+            lines = _TG_BLOCKS[key]()
+        except Exception as exc:  # noqa: BLE001 - one block must not
+            log.exception("status block")  # break the others
+            lines = [f"❌ не удалось прочитать: {exc}"]
+        if lines:
+            parts.append("\n".join(lines))
+    # Bases and their tables read better together in the full status.
+    if "dbs" in blocks and "tables" in blocks and len(parts) > 2:
+        parts[1:3] = [parts[1] + "\n" + parts[2]]
+    return "\n\n".join([head] + (parts or ["нечего показывать — в программе "
+                                           "это не настроено"]))
+
+
+def _tg_api(token: str, method: str, params: dict, timeout: int) -> dict:
+    import urllib.parse
+    import urllib.request
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    data = urllib.parse.urlencode(params).encode()
+    with urllib.request.urlopen(urllib.request.Request(url, data),
+                                timeout=timeout, context=_tg_ssl()) as resp:
+        return json.loads(resp.read() or b"{}")
+
+
+# Inline buttons: the bot's control panel. callback_data (<= 64 bytes):
+#   m - menu, v:<view> - a part of the status, n:ask / n:run / n:check -
+#   nightly tables, r:askall / r:all / r:<model id> - refresh failed
+#   models, q:pause / q:resume - the refresh queue, i:run - re-read
+#   Power BI. Starting something always goes through a confirmation
+#   button, except one model's refresh.
+
+TG_ERRORS = {
+    "pbi_not_signed_in": "нужно войти в Power BI в программе",
+    "nightly_running": "прогон уже идёт — дождитесь окончания",
+    "nightly_not_configured": "не указан скрипт перезапуска",
+    "dataflow_consent": "нет разрешения на обновление потоков данных",
+    "pbi_nothing": "нечего обновлять",
+}
+
+
+def _tg_err(exc: Exception) -> str:
+    code = getattr(exc, "code", "")
+    if isinstance(code, str) and code:
+        params = getattr(exc, "params", {}) or {}
+        detail = params.get("detail") or params.get("message") or ""
+        return "❌ " + TG_ERRORS.get(code, code) + (f": {detail}"
+                                                    if detail else "")
+    return f"❌ {type(exc).__name__}: {exc}"[:500]
+
+
+def _ik(rows: list) -> str:
+    return json.dumps({"inline_keyboard": [
+        [{"text": t, "callback_data": c} for t, c in r] for r in rows if r]},
+        ensure_ascii=False)
+
+
+def _tg_failed_models() -> list[dict]:
+    """Failed models the bot offers to refresh (as «Что исправить»)."""
+    d = inventory_data() or {}
+    old = old_ids(d)
+    out = []
+    for m in d.get("models", []):
+        last = (m.get("history") or {}).get("last") or {}
+        if str(last.get("status", "")).lower() in ("failed", "error") \
+                and not set_aside(m) and m["id"] not in old \
+                and m.get("refreshable") is not False \
+                and not re.search(r"usage metrics", m.get("name", ""), re.I):
+            out.append(m)
+    return out
+
+
+def _tg_main() -> tuple[str, str]:
+    rows = [[("📊 Статус", "v:status"), ("🗄 Базы", "v:bases")],
+            [("🌙 Ночные таблицы", "v:nightly"),
+             ("📈 Отчёты Power BI", "v:reports")]]
+    if CONFIG.get("dwh"):
+        rows.append([("🏭 DWH", "v:dwh")])
+    return "«Версии отчётов» — что показать?", _ik(rows)
+
+
+def _tg_nightly_todo(n: dict) -> list[dict]:
+    return [s for s in n["check"].get("steps") or []
+            if s.get("status") != "ok"]
+
+
+def _tg_view(key: str) -> tuple[str, str]:
+    """Text and buttons of one part of the status."""
+    entry = next(e for e in TG_MENU if e[0] == key)
+    text = status_text(entry[4], entry[1])
+    rows: list = []
+    if key in ("nightly", "status"):
+        n, _ = _tg_nightly_check()
+        if n is not None and not (n.get("run") or {}).get("alive") \
+                and _tg_nightly_todo(n):
+            rows.append([(f"▶ Перезапустить ночные таблицы "
+                          f"({len(_tg_nightly_todo(n))})", "n:ask")])
+        if key == "nightly":
+            rows.append([("🔁 Проверить сейчас", "n:check")])
+    if key in ("reports", "status"):
+        failed = _tg_failed_models()
+        if failed:
+            rows.append([(f"▶ Обновить не обновившиеся ({len(failed)})",
+                          "r:askall")])
+        if key == "reports":
+            rows += [[("▶ " + m["name"][:40], "r:" + m["id"])]
+                     for m in failed[:6]]
+            with _QUEUE_LOCK:
+                busy = bool(REFRESH_QUEUE)
+            if QUEUE_PAUSED["on"]:
+                rows.append([("▶ Продолжить очередь", "q:resume")])
+            elif busy:
+                rows.append([("⏸ Пауза очереди", "q:pause")])
+            rows.append([("🔄 Перечитать Power BI", "i:run")])
+    rows.append([("🔄 Показать заново", "v:" + key), ("« Меню", "m")])
+    return text, _ik(rows)
+
+
+def _tg_confirm(what: str) -> tuple[str, str]:
+    if what == "n":
+        n, msg = _tg_nightly_check()
+        if n is None:
+            return "\n".join(msg), _ik([[("« Меню", "m")]])
+        if not _tg_nightly_todo(n):
+            return "Перезапускать нечего — все ночные таблицы OK.", \
+                _ik([[("« Ночные таблицы", "v:nightly")]])
+        text = ("Перезапустить ночные таблицы:\n"
+                + "\n".join(f"• {s['title']}" for s in _tg_nightly_todo(n))
+                + "\n\nСкрипт сам дождётся конца окна restore и свежей "
+                  "базы; итог пришлёт сюда.")
+        return text, _ik([[("✅ Да, запустить", "n:run"),
+                           ("Отмена", "v:nightly")]])
+    failed = _tg_failed_models()
+    if not failed:
+        return "Не обновившихся отчётов нет.", _ik([[("« Отчёты",
+                                                      "v:reports")]])
+    text = ("Поставить в очередь на обновление (по одному):\n"
+            + "\n".join(f"• {m['name']} ({m.get('workspace', '')})"
+                        for m in failed[:30]))
+    return text, _ik([[("✅ Да, обновить", "r:all"),
+                       ("Отмена", "v:reports")]])
+
+
+def _tg_edit(token: str, chat: str, msg_id: Any, text: str,
+             markup: str) -> None:
+    try:
+        _tg_api(token, "editMessageText",
+                {"chat_id": chat, "message_id": msg_id, "text": text[:4096],
+                 "reply_markup": markup,
+                 "disable_web_page_preview": "true"}, 20)
+    except OSError as exc:
+        # "message is not modified" (same text) is not an error.
+        if getattr(exc, "code", 0) != 400:
+            raise
+
+
+def _tg_split(chat: str) -> list[str]:
+    """TELEGRAM_CHAT_ID may hold several chats: "451181540,-5144116427"."""
+    return [c.strip() for c in str(chat).split(",") if c.strip()]
+
+
+def _tg_send(token: str, chat: str, text: str, markup: str = "") -> None:
+    for one in _tg_split(chat):
+        params = {"chat_id": one, "text": text[:4096],
+                  "disable_web_page_preview": "true"}
+        if markup:
+            params["reply_markup"] = markup
+        _tg_api(token, "sendMessage", params, 20)
+
+
+def _tg_after_inventory(token: str, chat: str) -> None:
+    """Send the Power BI part once the re-reading is over."""
+    for _ in range(120):
+        time.sleep(15)
+        with _INV_LOCK:
+            if INV["status"] != "running":
+                break
+    try:
+        text, markup = _tg_view("reports")
+        _tg_send(token, chat, text, markup)
+    except Exception:  # noqa: BLE001 - only a follow-up
+        log.exception("telegram after inventory")
+
+
+def _tg_callback(token: str, chat: str, q: dict) -> None:
+    """A pressed inline button."""
+    data = str(q.get("data") or "")
+    msg_id = (q.get("message") or {}).get("message_id")
+    frm = q.get("from") or {}
+    note, answered = "", False
+    text: Optional[str] = None
+    markup = ""
+    if data != "m" and not data.startswith("v:") and not _tg_admin(frm):
+        # Others in a group only look: no checks, restarts or queue.
+        log.info("telegram: button %s refused for %s (not an admin)", data,
+                 frm.get("username") or frm.get("id"))
+        try:
+            _tg_api(token, "answerCallbackQuery",
+                    {"callback_query_id": q["id"], "show_alert": "true",
+                     "text": "👀 Только просмотр: проверки, перезапуски и "
+                             "очередь обновлений запускает администратор "
+                             "бота."}, 20)
+        except OSError:
+            pass
+        return
+    try:
+        if data in ("n:run", "n:check", "i:run", "r:all") \
+                or data.startswith("q:") \
+                or (data.startswith("r:") and data != "r:askall"):
+            log.info("telegram: button %s by %s", data,
+                     frm.get("username") or frm.get("id"))
+        if data == "m":
+            text, markup = _tg_main()
+        elif data.startswith("v:") and any(e[0] == data[2:]
+                                           for e in TG_MENU):
+            text, markup = _tg_view(data[2:])
+        elif data == "n:check":
+            _tg_api(token, "answerCallbackQuery",
+                    {"callback_query_id": q["id"],
+                     "text": "Проверяю, до 3 минут…"}, 20)
+            answered = True
+            nightly_check()
+            text, markup = _tg_view("nightly")
+        elif data == "n:ask":
+            text, markup = _tg_confirm("n")
+        elif data == "n:run":
+            act_nightly_run({"mode": "needed"})
+            note = "Запущено"
+            text, markup = _tg_view("nightly")
+            text = "▶ Перезапуск запущен, итог придёт сообщением.\n\n" + text
+        elif data == "r:askall":
+            text, markup = _tg_confirm("r")
+        elif data.startswith("r:"):
+            ids = [m["id"] for m in _tg_failed_models()] if data == "r:all" \
+                else [data[2:]]
+            res = act_pbi_refresh({"ids": ids})
+            note = f"В очереди: {len(res['queue'])}"
+            text, markup = _tg_view("reports")
+            text = (f"▶ Поставлено в очередь: {len(res['queued'])}"
+                    + (" (начнётся после окна restore)" if res["window"]
+                       else "") + "\n\n" + text)
+        elif data in ("q:pause", "q:resume"):
+            act_pbi_queue_pause({"paused": data == "q:pause"})
+            note = "Пауза" if data == "q:pause" else "Очередь продолжена"
+            text, markup = _tg_view("reports")
+        elif data == "i:run":
+            act_pbi_inventory({})
+            note = "Перечитываю, пришлю итог"
+            threading.Thread(target=_tg_after_inventory,
+                             args=(token, chat), daemon=True).start()
+            text, markup = _tg_view("reports")
+            text = "🔄 Перечитываю Power BI — итог пришлю отдельным " \
+                   "сообщением.\n\n" + text
+        else:
+            text, markup = _tg_main()
+    except Exception as exc:  # noqa: BLE001 - shown in the chat
+        log.warning("telegram button %s: %s", data, type(exc).__name__)
+        note = _tg_err(exc)
+    if not answered:
+        try:
+            _tg_api(token, "answerCallbackQuery",
+                    {"callback_query_id": q["id"], "text": note[:190],
+                     "show_alert": "true" if note.startswith("❌")
+                     else "false"}, 20)
+        except OSError:
+            pass
+    elif note.startswith("❌"):
+        _tg_send(token, chat, note)
+    if text is not None:
+        _tg_edit(token, chat, msg_id, text, markup)
+
+
+def _tg_message(token: str, chat: str, text: str) -> None:
+    entry = _tg_command(text)
+    if entry:
+        log.info("telegram: /%s asked", entry[0])
+        body, markup = _tg_view(entry[0])
+        _tg_send(token, chat, body, markup)
+    elif TG_HELP_CMD.match(text):
+        if re.match(r"^\s*/start", text):
+            _tg_send(token, chat, _tg_help(), _tg_keyboard())
+        body, markup = _tg_main()
+        _tg_send(token, chat, body, markup)
+
+
+def _tg_admin(frm: dict) -> bool:
+    """Whether a Telegram user may press action buttons: config.json
+    "telegram": {"admins": [user ids]}, by default the owners of the
+    private chats in TELEGRAM_CHAT_ID (a private chat id = user id)."""
+    admins = (CONFIG.get("telegram") or {}).get("admins")
+    if admins is None:
+        try:
+            admins = [c for c in _tg_split(_tg_credentials()[1])
+                      if not c.startswith("-")]
+        except AppError:
+            admins = []
+    return str(frm.get("id", "")) in {str(a).strip() for a in admins}
+
+
+def _tg_chats(chat: str) -> tuple:
+    """Chats the bot answers in: TELEGRAM_CHAT_ID (comma-separated; the
+    alerts go to all of them) and config.json "telegram": {"chats": [...]}
+    (answers only, no alerts)."""
+    extra = (CONFIG.get("telegram") or {}).get("chats") or []
+    out = _tg_split(chat) + [str(c).strip() for c in extra if str(c).strip()]
+    return tuple(dict.fromkeys(out))
+
+
+_TG_FOREIGN: set = set()
+
+
+def _tg_foreign(c: dict) -> None:
+    """Log a chat the bot is not allowed to answer in (once per run):
+    its id is what goes into "telegram": {"chats": [...]}."""
+    cid = str(c.get("id"))
+    if cid in _TG_FOREIGN:
+        return
+    _TG_FOREIGN.add(cid)
+    log.info("telegram: chat %s (%s «%s») is not in telegram.chats — "
+             "ignored", cid, c.get("type", ""),
+             c.get("title") or c.get("username") or "")
+
+
+def _tg_handle(token: str, chats: tuple, u: dict) -> None:
+    try:
+        if u.get("my_chat_member"):
+            c = u["my_chat_member"].get("chat") or {}
+            if str(c.get("id")) not in chats:
+                _tg_foreign(c)
+            return
+        if u.get("callback_query"):
+            q = u["callback_query"]
+            c = (q.get("message") or {}).get("chat") or {}
+            if str(c.get("id")) in chats:
+                _tg_callback(token, str(c["id"]), q)
+            else:
+                _tg_foreign(c)
+            return
+        msg = u.get("message") or {}
+        c = msg.get("chat") or {}
+        if str(c.get("id")) in chats:
+            _tg_message(token, str(c["id"]), str(msg.get("text") or ""))
+        elif c:
+            _tg_foreign(c)
+    except Exception as exc:  # noqa: BLE001 - one update, keep going
+        log.warning("telegram update: %s", type(exc).__name__)
+
+
+def _tg_bot_poller() -> None:
+    """Answer the menu and buttons in the bot chat (long polling)."""
+    offset, menu_set = None, False
+    while True:
+        cfg = CONFIG.get("telegram") or {}
+        if cfg.get("commands", True) is False:
+            time.sleep(300)
+            continue
+        try:
+            token, chat = _tg_credentials()
+        except AppError:
+            time.sleep(600)
+            continue
+        chats = _tg_chats(chat)
+        if menu_set != chats:
+            # The «Menu» button: only in these chats, so the bot's other
+            # users (if any) see nothing new.
+            for one in chats:
+                try:
+                    _tg_api(token, "setMyCommands", {
+                        "commands": json.dumps(
+                            [{"command": "menu",
+                              "description": "кнопки управления"}]
+                            + [{"command": e[0], "description": e[2]}
+                               for e in _tg_menu()], ensure_ascii=False),
+                        "scope": json.dumps({"type": "chat",
+                                             "chat_id": one})}, 20)
+                except Exception as exc:  # noqa: BLE001 - commands work
+                    log.warning("telegram setMyCommands %s: %s", one,
+                                type(exc).__name__)
+            menu_set = chats
+        try:
+            if offset is None:
+                # Skip what was written while the app was not running.
+                res = _tg_api(token, "getUpdates", {"offset": -1,
+                                                    "timeout": 0}, 20)
+                upd = res.get("result") or []
+                offset = upd[-1]["update_id"] + 1 if upd else 0
+                continue
+            res = _tg_api(token, "getUpdates",
+                          {"offset": offset, "timeout": 50,
+                           "allowed_updates": '["message", "callback_query",'
+                                              ' "my_chat_member"]'}, 70)
+            for u in res.get("result") or []:
+                offset = u["update_id"] + 1
+                # Own thread: a button may run for minutes (check).
+                threading.Thread(target=_tg_handle, args=(token, chats, u),
+                                 daemon=True).start()
+        except Exception as exc:  # noqa: BLE001 - keep the loop alive
+            # 409: someone else reads this bot (another copy of the app
+            # or a webhook) - wait, never take it over.
+            detail = f"{type(exc).__name__}: {getattr(exc, 'code', '')}"
+            log.warning("telegram poll: %s", detail)
+            time.sleep(60)
 
 
 # ---------------------------------------------------- report usage
@@ -5041,6 +5720,7 @@ def main() -> None:
     threading.Thread(target=_warm_up, daemon=True).start()
     threading.Thread(target=_hash_refresher, daemon=True).start()
     threading.Thread(target=_inventory_timer, daemon=True).start()
+    threading.Thread(target=_tg_bot_poller, daemon=True).start()
     _load_queue()
     try:
         _resume_watches()

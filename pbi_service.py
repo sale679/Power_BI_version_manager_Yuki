@@ -1177,6 +1177,216 @@ def apply_definition(model_dir: Path, report_dir: Path,
                 sub.rmdir()
 
 
+# ------------------------------------------------ selective transfer
+#
+# A difference is split into units the user can take one by one: in a
+# model table file each measure / column / partition / hierarchy /
+# table annotation is a unit ("<file>#<kind> <name>", the table
+# header with its own properties is "<file>#"); any other file is one
+# unit ("<file>"). Report pages and pages.json follow automatically
+# when a page is added or removed.
+
+_TMDL_ITEM_RE = re.compile(
+    r"^\t(measure|column|hierarchy|partition|calculationGroup|annotation"
+    r"|changedProperty|extendedProperty)\s+('(?:[^']|'')*'|[^\s=]+)")
+_TABLE_FILE_RE = re.compile(r"^model/definition/tables/[^/]+\.tmdl$")
+_PAGE_RE = re.compile(r"^report/definition/pages/([^/]+)/")
+_KIND_RU = {"measure": "мера", "column": "колонка", "hierarchy": "иерархия",
+            "partition": "запрос (partition)", "annotation": "аннотация",
+            "calculationGroup": "группа вычислений",
+            "changedProperty": "изменённое свойство",
+            "extendedProperty": "доп. свойство"}
+
+
+def tmdl_split(text: str) -> tuple[list[str], list[tuple[str, list[str]]]]:
+    """Table TMDL -> (header lines, [(item key, lines)]).
+
+    An item starts at a one-tab line "measure|column|... <name>"; its
+    /// description lines above belong to it.
+    """
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    header: list[str] = []
+    blocks: list[tuple[str, list[str]]] = []
+    seen: dict[str, int] = {}
+    cur: Optional[list[str]] = None
+    pending: list[str] = []
+    for ln in lines:
+        if ln.startswith("\t///"):
+            pending.append(ln)
+            continue
+        m = _TMDL_ITEM_RE.match(ln)
+        if m:
+            key = f"{m.group(1)} {m.group(2)}"
+            seen[key] = seen.get(key, 0) + 1
+            if seen[key] > 1:
+                key += f" ({seen[key]})"
+            cur = pending + [ln]
+            pending = []
+            blocks.append((key, cur))
+            continue
+        target = cur if cur is not None else header
+        target.extend(pending)
+        pending = []
+        target.append(ln)
+    (cur if cur is not None else header).extend(pending)
+    return header, blocks
+
+
+def _trim(lines: list[str]) -> list[str]:
+    out = [ln.rstrip() for ln in lines]
+    while out and not out[-1]:
+        out.pop()
+    while out and not out[0]:
+        out.pop(0)
+    return out
+
+
+def tmdl_join(header: list[str], blocks: list[tuple[str, list[str]]]) -> str:
+    parts = [_trim(header)] + [_trim(b) for _, b in blocks]
+    return "\n\n".join("\n".join(x) for x in parts if x) + "\n"
+
+
+def tmdl_merge(local: str, remote: str, keys: set) -> str:
+    """Local table TMDL with the chosen items ("" = header) as in remote."""
+    lh, lb = tmdl_split(local)
+    rh, rb = tmdl_split(remote)
+    rdict = dict(rb)
+    lkeys = {k for k, _ in lb}
+    out = [(k, rdict[k] if k in keys else b) for k, b in lb
+           if not (k in keys and k not in rdict)]
+    prev = None
+    for k, b in rb:
+        if k in keys and k not in lkeys:
+            pos = next((i + 1 for i, (kk, _) in enumerate(out)
+                        if kk == prev), None)
+            if prev is None:
+                pos = 0
+            out.insert(len(out) if pos is None else pos, (k, b))
+        prev = k
+    return tmdl_join(rh if "" in keys else lh, out)
+
+
+def _index(side: tuple[dict, dict]) -> dict[str, tuple[str, bytes]]:
+    idx = {}
+    for prefix, files in (("model", side[0]), ("report", side[1])):
+        for path, data in files.items():
+            idx[f"{prefix}/{path.lower()}"] = (path, data)
+    return idx
+
+
+def _text(data: bytes) -> str:
+    return data.decode("utf-8-sig", errors="replace")
+
+
+def _unified(a: list[str], b: list[str], max_lines: int) -> tuple[str, int]:
+    lines = list(difflib.unified_diff(a, b, n=2, lineterm=""))[2:]
+    return "\n".join(lines[:max_lines]), max(0, len(lines) - max_lines)
+
+
+def diff_units(local: tuple[dict, dict], remote: tuple[dict, dict],
+               server_re: re.Pattern, max_lines: int = 300) -> list[dict]:
+    """Differences as units: [{"id", "file", "kind", "item", "diff",
+    "cut"}]; kind is differ | only_local | only_service."""
+    out = []
+    lidx, ridx = _index(local), _index(remote)
+    for f in file_diffs(local, remote, server_re, max_lines):
+        key = f["key"]
+        if f["kind"] == "differ" and _TABLE_FILE_RE.match(key):
+            lh, lb = tmdl_split(_text(lidx[key][1]))
+            rh, rb = tmdl_split(_text(ridx[key][1]))
+            if _trim(lh) != _trim(rh):
+                diff, cut = _unified(_trim(lh), _trim(rh), max_lines)
+                out.append({"id": key + "#", "file": key, "kind": "differ",
+                            "item": "", "diff": diff, "cut": cut})
+            ld, rd = dict(lb), dict(rb)
+            names = [k for k, _ in lb] + [k for k, _ in rb if k not in ld]
+            for name in names:
+                a, b = _trim(ld.get(name, [])), _trim(rd.get(name, []))
+                if a == b or (name.startswith("annotation PBI_ProTooling")):
+                    continue
+                diff, cut = _unified(a, b, max_lines)
+                kind = ("differ" if name in ld and name in rd
+                        else "only_local" if name in ld else "only_service")
+                out.append({"id": f"{key}#{name}", "file": key,
+                            "kind": kind, "item": name, "diff": diff,
+                            "cut": cut})
+            continue
+        out.append({"id": key, "file": key, "kind": f["kind"], "item": None,
+                    "diff": f["diff"], "cut": f["cut"]})
+    return out
+
+
+def unit_label(item: Optional[str]) -> str:
+    if item is None:
+        return ""
+    if item == "":
+        return "свойства таблицы"
+    kind, _, name = item.partition(" ")
+    return f"{_KIND_RU.get(kind, kind)} {name.strip(chr(39))}"
+
+
+def _with_page_deps(ids: set, lmap: dict, rmap: dict) -> set:
+    """Add what a chosen page change needs: a new page brings its page
+    file and pages.json; a removed page takes its whole folder."""
+    out = set(ids)
+    pages_json = "report/definition/pages/pages.json"
+    for key in list(ids):
+        m = _PAGE_RE.match(key.split("#", 1)[0])
+        if not m:
+            continue
+        page = f"report/definition/pages/{m.group(1)}/page.json"
+        if page in rmap and page not in lmap:
+            out.add(page)
+            out.add(pages_json)
+        if key == page and page in lmap and page not in rmap:
+            out.add(pages_json)
+            prefix = f"report/definition/pages/{m.group(1)}/"
+            out |= {k for k in lmap if k.startswith(prefix)}
+    return out
+
+
+def apply_units(model_dir: Path, report_dir: Path, remote: tuple[dict, dict],
+                ids: list[str], server_re: re.Pattern) -> list[str]:
+    """Take the chosen units from the service into a local project.
+
+    Returns the unit ids applied (with the page dependencies added).
+    """
+    local = (item_files(model_dir), item_files(report_dir))
+    lmap = content_map(local[0], local[1], server_re)
+    rmap = content_map(remote[0], remote[1], server_re)
+    chosen = _with_page_deps(set(ids), lmap, rmap)
+    lidx, ridx = _index(local), _index(remote)
+    folders = {"model": model_dir, "report": report_dir}
+    blocks: dict[str, set] = {}
+    for uid in chosen:
+        if "#" in uid:
+            key, _, item = uid.partition("#")
+            blocks.setdefault(key, set()).add(item)
+            continue
+        prefix, _, _ = uid.partition("/")
+        if uid in ridx:
+            rel = lidx[uid][0] if uid in lidx else ridx[uid][0]
+            target = folders[prefix] / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(ridx[uid][1])
+        elif uid in lidx:
+            (folders[prefix] / lidx[uid][0]).unlink()
+    for key, items in blocks.items():
+        rel, ldata = lidx[key]
+        merged = tmdl_merge(_text(ldata), _text(ridx[key][1]), items)
+        bom = ldata.startswith(b"\xef\xbb\xbf")
+        crlf = b"\r\n" in ldata
+        text = merged.replace("\n", "\r\n") if crlf else merged
+        (model_dir / rel).write_bytes(
+            (b"\xef\xbb\xbf" if bom else b"") + text.encode("utf-8"))
+    for folder in folders.values():
+        for sub in sorted((d for d in folder.rglob("*") if d.is_dir()),
+                          key=lambda d: len(d.parts), reverse=True):
+            if not any(sub.iterdir()):
+                sub.rmdir()
+    return sorted(chosen)
+
+
 def content_hash(cmap: dict[str, str]) -> str:
     sha = hashlib.sha256()
     for key in sorted(cmap):

@@ -1088,9 +1088,9 @@ function publishModal(env, only) {
 }
 
 /* What the service copy has that the folder has not, line by line:
-   "-" as in the folder, "+" as in Service. From here the service copy
-   can be downloaded into the folder (the old one goes to the archive). */
-const DIFF_KIND = { differ: "отличается", only_local: "есть только в папке", only_service: "есть только в Service" };
+   "-" as in the folder, "+" as in Service. The ticked differences (a
+   measure, a visual, a page...) or the whole service copy can be taken
+   into the folder (the old one goes to the archive). */
 function diffArea(key) {
   const k = key.replace(/^model\/(definition\/)?/, "").replace(/^report\/(definition\/)?/, "");
   if (key.startsWith("model/")) {
@@ -1117,45 +1117,59 @@ async function diffModal(r, e) {
     openModal(`<h3>${title}</h3><p class="lead" style="color:var(--bad)">${esc(errText(err))}</p><div class="foot"><button class="btn" id="dNo">Закрыть</button></div>`, true);
     $("#dNo").onclick = closeModal; return;
   }
+  const units = d.units || [];
   const groups = new Map();
-  for (const f of d.files) {
-    const [g, name] = diffArea(f.key);
+  units.forEach((u, n) => {
+    const [g, name] = diffArea(u.file);
     if (!groups.has(g)) groups.set(g, []);
-    groups.get(g).push({ ...f, name });
-  }
+    groups.get(g).push({ ...u, n, name: u.label ? `${name} · ${u.label}` : name });
+  });
+  const KIND = { differ: "отличается", only_local: "есть только в папке — перенос удалит", only_service: "есть только в Service — перенос добавит" };
   const order = ["Модель — таблицы и меры", "Модель — общее", "Отчёт — страницы и визуалы", "Отчёт — общее"];
   const body = order.filter(g => groups.has(g)).map(g => `<h4 style="margin:14px 0 4px">${g} (${groups.get(g).length})</h4>` +
-    groups.get(g).map(f => `<details class="dfile"${d.files.length <= 3 ? " open" : ""}><summary><b>${esc(f.name)}</b> <span class="muted">— ${DIFF_KIND[f.kind]}</span></summary>
-      <pre class="dpre">${diffHtml(f.diff)}${f.cut ? `<span class="dh">… ещё ${f.cut} строк</span>` : ""}</pre></details>`).join("")).join("");
+    groups.get(g).map(u => `<details class="dfile"${units.length <= 3 ? " open" : ""}><summary>
+        <input type="checkbox" class="dpick" data-n="${u.n}" title="Перенести это изменение из Service в папку" onclick="event.stopPropagation()">
+        <b>${esc(u.name)}</b> <span class="muted">— ${KIND[u.kind]}</span></summary>
+      <pre class="dpre">${diffHtml(u.diff)}${u.cut ? `<span class="dh">… ещё ${u.cut} строк</span>` : ""}</pre></details>`).join("")).join("");
   const envObj = S.envs.find(x => x.code === e) || {};
   const srvWarn = d.want_server && d.server && d.server !== d.want_server
-    ? `<div class="alert info" style="margin-top:10px">В модели в Service сервер <b>${esc(d.server)}</b>, у среды ${esc(e)} — <b>${esc(d.want_server)}</b>. При скачивании в папку будет записан сервер среды.</div>` : "";
+    ? `<div class="alert info" style="margin-top:10px">В модели в Service сервер <b>${esc(d.server)}</b>, у среды ${esc(e)} — <b>${esc(d.want_server)}</b>. В папке останется сервер среды.</div>` : "";
   openModal(`<h3>${title}</h3>
-    <p class="lead">${d.files.length ? `Отличается файлов: <b>${d.files.length}</b>. Строки <span style="color:var(--bad)">−</span> — как в папке, <span style="color:var(--ok)">+</span> — как в Service «${esc(d.workspace || "")}».
-      Данные (обновление) не сравниваются — только модель (меры, таблицы, запросы) и оформление отчёта.` : "Отличий нет — в Service то же содержимое, что в папке."}
+    <p class="lead">${units.length ? `Отличий: <b>${units.length}</b>. Строки <span style="color:var(--bad)">−</span> — как в папке, <span style="color:var(--ok)">+</span> — как в Service «${esc(d.workspace || "")}».
+      Данные (обновление) не сравниваются — только модель (меры, таблицы, запросы) и оформление отчёта.
+      Отметьте галочками, что перенести из Service в папку; новая или удалённая страница потянет за собой свои визуалы и порядок страниц.` : "Отличий нет — в Service то же содержимое, что в папке."}
       <br><span class="muted">${esc(d.path)}</span></p>
-    ${d.web_edit && d.files.some(f => f.key.startsWith("model/")) ? `<div class="alert info">Модель в Service правили прямо в браузере (веб-редактирование модели) — этих правок нет ни в одной папке, пока их не скачать.</div>` : ""}
-    ${srvWarn}${body}
+    ${d.web_edit && units.some(u => u.file.startsWith("model/")) ? `<div class="alert info">Модель в Service правили прямо в браузере (веб-редактирование модели) — этих правок нет ни в одной папке, пока их не перенести.</div>` : ""}
+    ${srvWarn}${units.length ? `<div style="margin-top:8px"><button class="btn sm" id="dAll">Отметить все</button> <button class="btn sm" id="dNone">Снять все</button></div>` : ""}${body}
     <div class="foot"><button class="btn" id="dNo">Закрыть</button>
-      ${d.files.length ? `<button class="btn primary" id="dGet" title="Заменить содержимое папки копией из Service; прежняя папка уйдёт в архив">Скачать из Service в ${esc(e)}…</button>` : ""}</div>`, true);
+      ${units.length ? `<button class="btn" id="dGet" title="Заменить содержимое папки копией из Service целиком">Скачать всё…</button>
+      <button class="btn primary" id="dPick" disabled>Перенести отмеченное…</button>` : ""}</div>`, true);
   $("#dNo").onclick = closeModal;
-  if (!d.files.length) return;
-  $("#dGet").onclick = async () => {
-    const ok = await confirmBox("Скачать из Service",
-      `${envTag(e)} <b>${esc(repName(r))}</b>: содержимое папки заменится копией из Power BI «${esc(d.workspace || "")}».<br>
+  if (!units.length) return;
+  const picked = () => [...document.querySelectorAll(".dpick:checked")].map(x => units[+x.dataset.n].id);
+  const sync = () => { const n = picked().length; $("#dPick").disabled = !n; $("#dPick").textContent = n ? `Перенести отмеченное (${n})…` : "Перенести отмеченное…"; };
+  document.querySelectorAll(".dpick").forEach(x => x.onchange = sync);
+  $("#dAll").onclick = () => { document.querySelectorAll(".dpick").forEach(x => x.checked = true); sync(); };
+  $("#dNone").onclick = () => { document.querySelectorAll(".dpick").forEach(x => x.checked = false); sync(); };
+  const run = async ids => {
+    const what = ids ? `отмеченные изменения (${ids.length}) перенесутся из Power BI «${esc(d.workspace || "")}» в папку` : `содержимое папки заменится копией из Power BI «${esc(d.workspace || "")}» целиком`;
+    const ok = await confirmBox(ids ? "Перенести из Service" : "Скачать из Service",
+      `${envTag(e)} <b>${esc(repName(r))}</b>: ${what}.<br>
       Прежняя папка — ${envObj.backup ? "в бэкап рядом с ней" : "в архив программы"}; настройки Desktop, вкладки DAX-запросов и схема модели останутся из папки.
-      <br><br>После этого папка будет «изменена» — зафиксируйте её как новую версию.${envObj.prod ? "<br><br><b>Это рабочий прод.</b>" : ""}`, "Скачать");
+      <br><br>После этого папка будет «изменена» — зафиксируйте её как новую версию.${envObj.prod ? "<br><br><b>Это рабочий прод.</b>" : ""}`, ids ? "Перенести" : "Скачать");
     if (!ok) return diffModal(r, e);
-    openModal(`<h3>${title}</h3><p class="lead">Скачиваю из Service…</p>`, true);
+    openModal(`<h3>${title}</h3><p class="lead">${ids ? "Переношу" : "Скачиваю"} из Service…</p>`, true);
     try {
-      const res = await api("pbi_download", { report: r, env: e, confirm_prod: true });
+      const res = await api("pbi_download", { report: r, env: e, confirm_prod: true, units: ids || [] });
       closeModal();
-      toast(`Скачано из Service в ${e}${res.backup ? "; прежняя папка — в бэкапе" : "; прежняя папка — в архиве"}. Зафиксируйте версию.`);
+      toast(`${ids ? `Перенесено изменений: ${res.units}` : "Скачано из Service"} в ${e}; прежняя папка — ${res.backup ? "в бэкапе" : "в архиве"}. Зафиксируйте версию.`);
       load();
     } catch (err) {
       if (!err.silent) { toast(errText(err), true); diffModal(r, e); }
     }
   };
+  $("#dGet").onclick = () => run(null);
+  $("#dPick").onclick = () => run(picked());
 }
 
 async function runCheck(body) {
@@ -1344,7 +1358,7 @@ function modelsTab(d) {
   const hidden = (d.hidden_models || []).filter(h => connMatch(h.workspace, h.report, ...(h.tables || []), ...(h.sources || [])))
     .filter(h => !CONN.onlyBad || (h.refresh && h.refresh.last_failed));
   const nbad = d.models.filter(m => !aside(m) && ["s-bad", "s-warn"].includes(modelState(m)[0])).length
-    + (d.hidden_models || []).filter(h => h.refresh && h.refresh.last_failed).length;
+    + (d.hidden_models || []).filter(hiddenBad).length;
   return `<div class="nt-actions" style="margin:0 0 10px">
       <input type="search" id="cnQ" placeholder="Поиск: модель, рабочая область, источник" value="${esc(CONN.q)}" style="flex:1;min-width:200px">
       ${CONN.q || CONN.kind ? `<button class="btn sm" id="cnReset">✕ показать все</button>` : ""}
@@ -1492,7 +1506,7 @@ function drawConns() {
   } else {
     const nUn = d.connections.filter(c => c.status === "unused").length;
     const nBad = d.models.filter(m => !aside(m) && ["s-bad", "s-warn"].includes(modelState(m)[0])).length
-      + (d.hidden_models || []).filter(h => h.refresh && h.refresh.last_failed).length;
+      + (d.hidden_models || []).filter(hiddenBad).length;
     body.innerHTML = head + `
       <p class="lead">Проверено ${fmtDate(d.date)}${d.user ? ` · ${esc(d.user)}` : " · без входа в Power BI"}${d.log ? ` · журнал шлюза с ${shortDT(d.log.since)}` : ""}.
         Программа только читает — удалять подключения нужно в Service:
@@ -1840,6 +1854,13 @@ function testWs(m) { return !m.personal && /test|тест|dev|demo|draft|sandbox
 /* Old models and dataflows: the list comes from the server (old_ids() in
    Python - the one rule for the UI, counters and Telegram). Tab «Старые». */
 const STALE_DAYS = 60;
+/* Model seen only in the gateway log: an error only when its last refresh
+   failed recently and not in a test workspace (server: hidden_failed). */
+function hiddenBad(h) {
+  const r = h.refresh || {};
+  return !!r.last_failed && !/test|тест|dev|demo|draft|sandbox/i.test(h.workspace || "")
+    && hoursAgo(r.last_fail) <= STALE_DAYS * 24;
+}
 function daysAgo(iso) { const t = Date.parse(iso || ""); return isNaN(t) ? null : (Date.now() - t) / 864e5; }
 function isOld(m) { return !!(CONN.old && CONN.old.has(m.id)); }
 /* A connection only old models / dataflows use and the gateway has not
@@ -2718,7 +2739,7 @@ const J = {
   version_fixed: d => `Зафиксирована версия <b>v${esc(d.version)}</b>${d.comment ? ` — ${esc(d.comment)}` : ""}`,
   version_reused: d => `Папка приведена к версии <b>v${esc(d.version)}</b>`,
   renamed: d => `Папка переименована под <b>v${esc(d.version)}</b>`,
-  pbi_downloaded: d => `Скачана из Power BI «${esc(d.workspace || "")}» — папка заменена копией из Service${d.backup ? `; бэкап прежней — «${esc(d.backup.split("\\").pop())}»` : d.archived ? "; прежняя копия — в архиве" : ""}`,
+  pbi_downloaded: d => `${d.units ? `Перенесено из Power BI «${esc(d.workspace || "")}» изменений: ${d.units}` : `Скачана из Power BI «${esc(d.workspace || "")}» — папка заменена копией из Service`}${d.backup ? `; бэкап прежней — «${esc(d.backup.split("\\").pop())}»` : d.archived ? "; прежняя копия — в архиве" : ""}`,
   copied: d => `Скопирована <b>v${esc(d.version)}</b>${d.backup ? `; бэкап прежней копии — «${esc(d.backup.split("\\").pop())}»` : d.archived ? "; прежняя копия — в архиве" : ""}${(d.pruned || []).length ? `; удалено старых бэкапов: ${d.pruned.length}` : ""}`,
   server: d => `Сервер: ${esc(d.old)} → <b>${esc(d.new)}</b>`,
   linked: d => `Привязана папка ${esc(d.rel)}`,

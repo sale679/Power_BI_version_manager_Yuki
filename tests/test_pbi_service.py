@@ -387,6 +387,58 @@ class NormalizeTest(unittest.TestCase):
             self.assertIn("DAXQueries/q.dax", got[0])
             self.assertFalse((report_dir / "definition/pages/old").exists())
 
+    def test_apply_units_one_measure_and_one_page(self) -> None:
+        srv = rm.SERVER_RE
+        table_l = ("table T\n\tlineageTag: t\n\n"
+                   "\t/// doc a\n\tmeasure a = 1\n\t\tlineageTag: a\n\n"
+                   "\tmeasure b = 1\n\t\tlineageTag: b\n\n"
+                   "\tmeasure gone = 0\n\n"
+                   "\tpartition T = m\n\t\tsource = x\n")
+        table_r = ("table T\n\tlineageTag: t\n\n"
+                   "\t/// doc a2\n\tmeasure a = 2\n\t\tlineageTag: a\n\n"
+                   "\tmeasure b = 2\n\t\tlineageTag: b\n\n"
+                   "\tmeasure new = 5\n\n"
+                   "\tpartition T = m\n\t\tsource = x\n")
+        local = ({"definition/tables/T.tmdl": table_l.encode()},
+                 {"definition/pages/pages.json": b'{"pageOrder": ["a"]}',
+                  "definition/pages/a/page.json": b'{"name": "a"}'})
+        remote = ({"definition/tables/T.tmdl": table_r.encode()},
+                  {"definition/pages/pages.json":
+                   b'{"pageOrder": ["a", "b"]}',
+                   "definition/pages/a/page.json": b'{"name": "a"}',
+                   "definition/pages/b/page.json": b'{"name": "b"}',
+                   "definition/pages/b/visuals/v/visual.json": b'{"x": 1}'})
+        ids = {u["id"] for u in pbi.diff_units(local, remote, srv)}
+        t = "model/definition/tables/t.tmdl#"
+        self.assertEqual(ids, {
+            t + "measure a", t + "measure b", t + "measure gone",
+            t + "measure new", "report/definition/pages/pages.json",
+            "report/definition/pages/b/page.json",
+            "report/definition/pages/b/visuals/v/visual.json"})
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir, report_dir = Path(tmp, "M"), Path(tmp, "R")
+            for folder, files in ((model_dir, local[0]),
+                                  (report_dir, local[1])):
+                for rel, data in files.items():
+                    (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (folder / rel).write_bytes(data)
+            applied = pbi.apply_units(
+                model_dir, report_dir, remote,
+                [t + "measure a", t + "measure new",
+                 "report/definition/pages/b/visuals/v/visual.json"], srv)
+            # The new page brings its page file and the page order.
+            self.assertIn("report/definition/pages/b/page.json", applied)
+            self.assertIn("report/definition/pages/pages.json", applied)
+            text = (model_dir / "definition/tables/T.tmdl").read_text("utf-8")
+            self.assertIn("/// doc a2\n\tmeasure a = 2", text)
+            self.assertIn("measure b = 1", text)       # not chosen
+            self.assertIn("measure gone = 0", text)    # not chosen
+            self.assertLess(text.index("measure b"), text.index("measure new"))
+            self.assertLess(text.index("measure new"), text.index("partition"))
+            got = (pbi.item_files(model_dir), pbi.item_files(report_dir))
+            left = {u["id"] for u in pbi.diff_units(got, remote, srv)}
+            self.assertEqual(left, {t + "measure b", t + "measure gone"})
+
 
 class AppTargetsTest(unittest.TestCase):
     """App is stale when published into after its last update."""
