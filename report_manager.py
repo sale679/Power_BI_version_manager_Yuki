@@ -4534,7 +4534,10 @@ def _tg_ssl():
     return ssl.create_default_context()
 
 
-def send_telegram(text: str, reply_markup: str = "") -> None:
+def send_telegram(text: str, reply_markup: str = "",
+                  reply_to: Optional[dict] = None) -> dict:
+    """Send to every chat; returns {chat: id of its first message}.
+    reply_to {chat: message id}: the first chunk answers that message."""
     import urllib.parse
     import urllib.request
     token, chat = _tg_credentials()
@@ -4549,17 +4552,24 @@ def send_telegram(text: str, reply_markup: str = "") -> None:
     ctx = _tg_ssl()
     sends = [(one, i, chunk) for one in _tg_split(chat)
              for i, chunk in enumerate(chunks)]
+    first_ids: dict = {}
     for one, i, chunk in sends:
         params = {"chat_id": one, "text": chunk[:4096],
                   "disable_web_page_preview": "true"}
         if reply_markup and i == len(chunks) - 1:
             params["reply_markup"] = reply_markup
+        if i == 0 and (reply_to or {}).get(one):
+            params["reply_to_message_id"] = str(reply_to[one])
+            params["allow_sending_without_reply"] = "true"
         data = urllib.parse.urlencode(params).encode()
         try:
             with urllib.request.urlopen(urllib.request.Request(url, data),
                                         timeout=20, context=ctx) as resp:
                 answer = json.loads(resp.read() or b"{}")
             chat_info = (answer.get("result") or {}).get("chat") or {}
+            if i == 0:
+                first_ids[one] = (answer.get("result") or {}).get(
+                    "message_id")
             log.info("telegram: sent, message %s to %s %s",
                      (answer.get("result") or {}).get("message_id"),
                      chat_info.get("type"),
@@ -4579,6 +4589,14 @@ def send_telegram(text: str, reply_markup: str = "") -> None:
                 detail = type(exc).__name__
             log.warning("telegram: %s", detail)
             raise AppError("tg_failed", detail=detail[:300]) from None
+    return first_ids
+
+
+NET_ERROR_RE = (r"Невозможно соединиться с удаленным сервером|"
+                r"Unable to connect to the remote server|"
+                r"remote name could not be resolved|"
+                r"не удается разрешить удаленное имя|"
+                r"connection was closed|соединение было закрыто")
 
 
 def _fail_text(m: dict) -> tuple[str, str]:
@@ -4594,7 +4612,12 @@ def _fail_text(m: dict) -> tuple[str, str]:
                                        re.I):
         return ("неверный логин / пароль подключения",
                 "Подключения → «Сменить пароль…»")
-    if re.search(r"clusterdetails|PowerPlatformDataflows", err):
+    if re.search(NET_ERROR_RE, err, re.I):
+        return ("сбой сети: шлюз YK-10 не достучался до Power BI",
+                "обычно проходит само — следующее обновление по расписанию "
+                "или «Обновить»")
+    if re.search(r"clusterdetails|PowerPlatformDataflows", err) \
+            and re.search(r"TokenExpired|\b40[13]\b|OAuth|AADSTS", err):
         return ("истёк вход OAuth к потокам данных",
                 "Управление подключениями → подключение потоков данных → "
                 "«Изменить» → «Войти»")
@@ -4666,6 +4689,8 @@ def notify_refresh_failures(data: Optional[dict]) -> int:
                 continue
             new.append((local, m))
             keys[m["id"]] = key
+        sent = state.get("_sent") or {}
+        cleared = _recovered(data, sent)
         if new:
             new.sort(key=lambda x: x[0])
             parts = [f"⚠ Power BI: {len(new)} "
@@ -4677,12 +4702,67 @@ def notify_refresh_failures(data: Optional[dict]) -> int:
                     f"Причина: {cause}\nЧто сделать: {todo}")
             parts.append("Подробности и «Обновить» — программа «Версии "
                          "отчётов» → «Подключения».")
-            send_telegram("\n\n".join(parts))
+            ids = send_telegram("\n\n".join(parts))
             log.info("telegram: %d failed refresh(es) sent", len(new))
-        if keys or first:
+            for local, m in new:
+                sent[m["id"]] = {"fail": keys[m["id"]], "msg": ids,
+                                 "at": local.strftime("%H:%M"),
+                                 "cause": _fail_text(m)[0]}
+        if cleared:
+            _send_all_clear(cleared, sent)
+        if keys or first or cleared or new:
             state.update(keys)
+            state["_sent"] = sent
             write_json(NOTIFY_STATE, state)
         return len(new)
+
+
+def _recovered(data: dict, sent: dict) -> list:
+    """Models from sent failure messages that refreshed fine afterwards
+    (gone ones / older than 2 days are just forgotten)."""
+    by_id = {m["id"]: m for m in data.get("models", [])}
+    now = datetime.now(timezone.utc)
+    out = []
+    for mid, info in list(sent.items()):
+        fail = _utc(str(info.get("fail") or ""))
+        m = by_id.get(mid)
+        if fail is None or m is None or now - fail > timedelta(days=2):
+            sent.pop(mid, None)
+            continue
+        last = (m.get("history") or {}).get("last") or {}
+        end = _utc(str(last.get("end") or ""))
+        if str(last.get("status", "")).lower() == "completed" \
+                and end is not None and end > fail:
+            out.append((end.astimezone().replace(tzinfo=None), m, info))
+    return out
+
+
+def _send_all_clear(cleared: list, sent: dict) -> None:
+    """One "отбой" message per original alert, as a reply to it."""
+    groups: dict = {}
+    for end, m, info in cleared:
+        key = json.dumps(info.get("msg") or {}, sort_keys=True)
+        groups.setdefault(key, []).append((end, m, info))
+    for key, items in groups.items():
+        items.sort(key=lambda x: x[0])
+        one = len(items) == 1
+        parts = ["✅ Отбой: " + ("отчёт обновился" if one
+                               else f"отчёты обновились ({len(items)})")]
+        for end, m, info in items:
+            parts.append(
+                f"«{m['name']}» ({m['workspace']}) — обновился в "
+                f"{end:%H:%M}, данные свежие.\n"
+                f"Ошибка в {info.get('at', '?')} ({info.get('cause', '')}) "
+                f"была разовой, ничего делать не нужно.")
+        try:
+            send_telegram("\n\n".join(parts),
+                          reply_to=json.loads(key) or None)
+        except AppError as exc:
+            log.warning("telegram all-clear: %s", exc)
+            continue
+        for _, m, _ in items:
+            sent.pop(m["id"], None)
+        log.info("telegram: all-clear for %d model(s) sent", len(items))
 
 
 def on_demand(m: dict) -> bool:
