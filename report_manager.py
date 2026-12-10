@@ -137,7 +137,8 @@ def normalize_env(env: dict) -> dict:
     # Back up the current copy next to it before replacing (default: prod).
     out["backup"] = bool(env.get("backup", out["prod"]))
     # Published to Power BI; the workspace is chosen per report when
-    # linking, pbi_workspace is only the default.
+    # linking, pbi_workspace is the default - and for a non-prod
+    # environment the only workspace allowed (see _locked_ws).
     out["pbi_publish"] = bool(env.get("pbi_publish",
                                       bool(env.get("pbi_workspace"))))
     for key in ("host", "share", "server_path", "account",
@@ -2947,6 +2948,7 @@ def _publish_one(task: dict, item: dict) -> dict:
     item["step"] = "prepare"
     if not entry.get("workspace_id"):
         raise AppError("pbi_not_linked", report=rep["name"], env=env)
+    _publish_guard(rid, env, entry)
     ws_id, ws_name = _workspace(env, entry)
     model_files, report_files, cmap = pbi.local_snapshot(path, SERVER_RE)
     pbips = sorted(path.glob("*.pbip"))
@@ -3053,7 +3055,9 @@ def act_pbi_items(body: dict) -> dict:
         # one (test and prod may update one report - one link).
         bound = reg["service"].get(rep["id"], {})
         sibling = next((x for e, x in bound.items()
-                        if e != env and x.get("report_id")), {})
+                        if e != env and x.get("report_id") and e in ENVS
+                        and ENVS[e]["prod"] == ENVS.get(env, {}).get("prod")),
+                       {})
         try:
             path = _instance_path(rep, env)
             pbips = sorted(path.glob("*.pbip"))
@@ -3068,6 +3072,11 @@ def act_pbi_items(body: dict) -> dict:
         raise AppError("pbi_no_workspace", env=env)
     spaces = [{"id": w["id"], "name": w.get("displayName", "")}
               for w in FAB.workspaces()]
+    locked = _locked_ws(env)
+    if locked:
+        spaces = [w for w in spaces
+                  if w["id"].lower() == str(locked[0]).lower()]
+        body = dict(body, workspace_id=locked[0])
     chosen = str(body.get("workspace_id") or "")
     if not chosen and entry.get("workspace_id"):
         chosen = entry["workspace_id"]
@@ -3102,6 +3111,7 @@ def act_pbi_items(body: dict) -> dict:
                 "env": next(e for e, x in reg["service"][rep["id"]].items()
                             if x is sibling)}
     return {"workspace": ws,
+            "locked": bool(locked),
             "sibling": hint,
             "workspaces": sorted(spaces, key=lambda w: w["name"].lower()),
             "reports": sorted(reports, key=lambda i: i["name"].lower()),
@@ -3125,9 +3135,17 @@ def act_pbi_link(body: dict) -> dict:
     for value in (report_id, model_id):
         if value and not pbi.GUID_RE.match(value):
             raise AppError("cfg_bad_guid", value=value)
+    locked = _locked_ws(env)
+    if locked and str(ws_id).lower() != str(locked[0]).lower():
+        raise AppError("pbi_ws_locked", env=env, workspace=locked[1],
+                       linked=ws_name)
     with LOCK:
         reg = load_registry()
         rep = find_report(reg, body["report"])
+        other = _prod_mix(reg["service"].get(rep["id"], {}), env,
+                          report_id, model_id)
+        if other:
+            raise AppError("pbi_link_prod_mix", env=env, other=other)
         e = _entry(reg, rep["id"], env)
         e.update({"workspace_id": ws_id, "workspace": ws_name,
                   "report_id": report_id or None,
@@ -3151,6 +3169,47 @@ def act_pbi_unlink(body: dict) -> dict:
     return {}
 
 
+def _locked_ws(env: str) -> Optional[tuple[str, str]]:
+    """A non-prod environment with a workspace in the settings publishes
+    only into that workspace: (id, name), else None."""
+    e = ENVS.get(env) or {}
+    if e.get("prod") or not e.get("pbi_workspace"):
+        return None
+    return FAB.resolve_workspace(e["pbi_workspace"])
+
+
+def _prod_mix(entries: dict, env: str, report_id: Optional[str],
+              model_id: Optional[str]) -> Optional[str]:
+    """Another environment bound to the same report or model whose
+    prod flag differs: a test copy must never land in a prod report."""
+    ids = {str(x).lower() for x in (report_id, model_id) if x}
+    if not ids or env not in ENVS:
+        return None
+    for e, x in entries.items():
+        if e == env or e not in ENVS or ENVS[e]["prod"] == ENVS[env]["prod"]:
+            continue
+        if ids & {str(v).lower() for v in (x.get("report_id"),
+                                            x.get("model_id")) if v}:
+            return e
+    return None
+
+
+def _publish_guard(rid: str, env: str, entry: dict) -> None:
+    """Refuse a publication that would leave the environment's lane."""
+    with LOCK:
+        entries = dict(load_registry()["service"].get(rid, {}))
+    other = _prod_mix(entries, env, entry.get("report_id"),
+                      entry.get("model_id"))
+    if other:
+        raise AppError("pbi_shared_prod", env=env, other=other,
+                       test=other if ENVS[env]["prod"] else env)
+    locked = _locked_ws(env)
+    if locked and entry.get("workspace_id") and \
+            str(entry["workspace_id"]).lower() != str(locked[0]).lower():
+        raise AppError("pbi_ws_locked", env=env, workspace=locked[1],
+                       linked=entry.get("workspace") or "")
+
+
 def _touches_prod(rid: str, env: str) -> bool:
     """Publishing replaces what a production environment publishes."""
     if ENVS[env]["prod"]:
@@ -3170,6 +3229,9 @@ def act_pbi_publish(body: dict) -> dict:
         env = str(t.get("env", ""))
         if env not in pbi_envs():
             raise AppError("pbi_no_workspace", env=env)
+        with LOCK:
+            entry = dict(_entry(load_registry(), str(t["report"]), env))
+        _publish_guard(str(t["report"]), env, entry)
         prod = _touches_prod(str(t["report"]), env)
         if prod and not body.get("confirm_prod"):
             raise AppError("pbi_prod_confirm", env=env)

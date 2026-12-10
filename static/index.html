@@ -616,6 +616,9 @@ const ERR = {
   pbi_pick_workspace: p => `У среды ${p.env} нет рабочей области по умолчанию — выберите её для отчёта в «Привязать…».`,
   pbi_busy: "Уже идёт публикация или сверка — дождитесь окончания.",
   pbi_prod_confirm: p => `Публикация в рабочий прод (${p.env}) — нужна галочка подтверждения.`,
+  pbi_ws_locked: p => `${p.env} публикует только в рабочую область «${p.workspace}» (Настройки → Power BI)${p.linked ? `, а отчёт привязан к «${p.linked}»` : ""}. Перепривяжите его к «${p.workspace}».`,
+  pbi_shared_prod: p => `${p.env} и ${p.other} привязаны к одному и тому же отчёту в Service — тестовая публикация попала бы к сотрудникам. Перепривяжите ${p.test || p.env} к своему отчёту.`,
+  pbi_link_prod_mix: p => `Этот отчёт уже привязан к ${p.other}. Тест и прод не могут публиковать в один и тот же отчёт — выберите другой или «создать новый».`,
   pbi_nothing: "Ничего не выбрано.",
   pbi_nothing_linked: "Нет отчётов, привязанных к Power BI Service.",
   pbi_not_linked: p => `«${p.report}» в ${p.env} не привязан к отчёту в Service.`,
@@ -912,7 +915,8 @@ function svcLine(r, e, i) {
     ${c.date ? `<span class="muted"> · сверено ${fmtDate(c.date)}</span>` : ""}
     ${srv || ref ? `<br>${[srv, ref].filter(Boolean).join(" · ")}` : ""}
     ${appLine(s)}
-    ${(s.shared_with || []).length ? `<br><span title="Эти среды публикуют в один и тот же отчёт — у сотрудников одна ссылка">общий с ${s.shared_with.map(x => esc(x)).join(", ")}</span>` : ""}
+    ${s.shared_prod && !e.prod ? `<br><b style="color:var(--bad)" title="Публикация отсюда попала бы к сотрудникам — программа её не пустит">⚠ тот же отчёт, что в проде — перепривяжите к своему</b>`
+      : (s.shared_with || []).length ? `<br><span title="Эти среды публикуют в один и тот же отчёт — у сотрудников одна ссылка">общий с ${s.shared_with.map(x => esc(x)).join(", ")}</span>` : ""}
     <div class="tools">
       ${canPub ? `<button class="ibtn ${st.differs ? "hl" : ""}" data-act="pbipub" ${id} title="Опубликовать v${esc(i.version)} в «${esc(s.workspace)}»">Опубликовать</button>` : ""}
       <button class="ibtn" data-act="pbicheck" ${id} title="Прочитать из Service и сравнить по содержимому">Сверить</button>
@@ -1007,7 +1011,8 @@ async function linkModal(rid, env, wsId) {
   openModal(`<h3>Привязать к Power BI — ${esc(r.name)}</h3>
     <p class="lead">${envTag(env)} Выберите отчёт, который уже опубликован: при публикации он <b>обновится на месте</b> —
       ссылка и место в приложении сохранятся. «Создать новый» — появится второй отчёт рядом со старым.</p>
-    <div class="field"><label>Рабочая область</label><select id="lWs">${wsOpts}</select></div>
+    <div class="field"><label>Рабочая область</label><select id="lWs" ${d.locked ? "disabled" : ""}>${wsOpts}</select>
+      ${d.locked ? `<div class="muted" style="margin-top:4px">${envTag(env)} публикует только сюда (Настройки → Power BI).</div>` : ""}</div>
     ${ws ? `
     ${!d.linked.report_id && sib.report_id ? `<div class="alert info">Подставлен тот же отчёт, что у ${envTag(sib.env)} — обе среды будут публиковать в него (одна ссылка для сотрудников). В ячейке будет видно, из какой среды он опубликован.</div>`
       : !d.linked.report_id && (d.guess.report_id || d.guess.model_id) ? `<div class="alert info">Отчёт подобран по названию — проверьте.</div>` : ""}
@@ -1054,10 +1059,12 @@ function publishModal(env, only) {
       const st = svcStatus(s, i, env);
       const versioned = i.version && i.status !== "changed";
       const linked = s.linked || (s.name !== null && s.name !== undefined);
-      const can = versioned && linked;
+      const mixed = s.shared_prod && !ev.prod;
+      const can = versioned && linked && !mixed;
       const on = can && (only === r.id || (!only && st.differs));
       const note = !versioned ? `<span style="color:var(--chg)">есть незафиксированные правки — сначала «Зафиксировать»</span>`
         : !linked ? `не привязан — <button class="link" data-act="pbilink" data-r="${esc(r.id)}" data-e="${esc(env)}">привязать…</button>`
+        : mixed ? `<b style="color:var(--bad)">привязан к отчёту прода «${esc(s.workspace || "?")}» — не публикуется</b> · <button class="link" data-act="pbilink" data-r="${esc(r.id)}" data-e="${esc(env)}">перепривязать…</button>`
         : esc(`→ «${s.workspace || "?"}» · ` + (s.linked ? `сейчас: ${st.txt}` : `будет создан новый «${s.name}»`)) +
           (s.shared_prod && !ev.prod ? ` · <b style="color:var(--bad)">общий с продом — сотрудники увидят сразу</b>` : "");
       return `<label class="tgt ${on ? "on" : ""}" data-env="${esc(r.id)}">
@@ -3062,7 +3069,7 @@ function drawSettings() {
   const pbiRows = CFG.envs.map((e, k) => `
       <div>${envTag(e.code || "?")} ${esc(e.title || "")}</div>
       <label class="check"><input type="checkbox" data-ei="${k}" data-ef="pbi_publish" ${e.pbi_publish ? "checked" : ""}> публиковать</label>
-      <input type="text" data-ei="${k}" data-ef="pbi_workspace" value="${esc(e.pbi_workspace || "")}" placeholder="пусто — у каждого отчёта своя">`).join("");
+      <input type="text" data-ei="${k}" data-ef="pbi_workspace" value="${esc(e.pbi_workspace || "")}" placeholder="${e.prod ? "пусто — у каждого отчёта своя" : "пусто — у каждого своя; указана — только в неё"}">`).join("");
   const sec = (id, html) => `<div class="setsec" data-sec="${id}" style="${SET_TAB === id ? "" : "display:none"}">${html}</div>`;
   const nav = SET_SECTIONS.map(([id, title, sub]) =>
     `<button data-stab="${id}" class="${SET_TAB === id ? "on" : ""}">${title}<small>${sub}</small></button>`).join("");
