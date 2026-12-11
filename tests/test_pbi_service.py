@@ -276,6 +276,50 @@ class PbiServiceTest(unittest.TestCase):
         self.assertEqual(job["items"][0]["error"]["code"],
                          "source_not_versioned")
 
+    def test_own_workspace_publishes_unlinked_as_new(self) -> None:
+        # DEV has its own workspace ("BI Test"): no link is needed.
+        svc = self.svc()
+        self.assertFalse(svc["linked"])
+        self.assertEqual(svc["name"], "Sales")
+        job = self.publish()
+        self.assertEqual(job["status"], "done", job)
+        svc = self.svc()
+        self.assertTrue(svc["linked"])
+        self.assertEqual((svc["workspace_id"], svc["workspace"]),
+                         ("ws-1", "BI Test"))
+        self.assertTrue(svc["local_same"])
+        # Prod has no own workspace: still needs a link.
+        rm.act_copy({"report": "sales", "from": "DEV",
+                     "targets": ["PROD"]})
+        self.assertIsNone(self.svc("PROD")["name"])
+
+    def test_empty_diff_clears_other_content(self) -> None:
+        self.publish()
+        with rm.LOCK:
+            reg = rm.load_registry()
+            chk = reg["service"]["sales"]["DEV"]["check"]
+            chk.update(hash="0" * 64, version=None,
+                       diff={"differ": ["x"], "only_local": [],
+                             "only_service": [], "counts": [0, 0, 1]})
+            rm.save_registry(reg)
+        self.assertFalse(self.svc()["local_same"])
+        res = rm.act_pbi_diff({"report": "sales", "env": "DEV"})
+        self.assertEqual(res["units"], [])
+        svc = self.svc()
+        self.assertTrue(svc["local_same"])
+        self.assertEqual(svc["check"]["version"], "1.0")
+
+    def test_old_hash_version_shows_not_checked(self) -> None:
+        self.publish()
+        with rm.LOCK:
+            reg = rm.load_registry()
+            reg["service"]["sales"]["DEV"]["check"]["hv"] = 1
+            rm.save_registry(reg)
+        svc = self.svc()
+        self.assertNotIn("hash", svc["check"])
+        self.assertIsNone(svc["local_same"])
+        self.assertEqual(svc["check"]["server"], "dev")
+
     def test_validate_config_powerbi(self) -> None:
         cfg = rm.validate_config({
             "envs": [{"code": "DEV", "title": "Dev", "root": "C:\\x",
@@ -290,6 +334,24 @@ class PbiServiceTest(unittest.TestCase):
 
 
 class NormalizeTest(unittest.TestCase):
+    def test_table_item_order_ignored(self) -> None:
+        srv = rm.SERVER_RE
+        a = (b"table t\n\tlineageTag: 1\n\n\tmeasure m = 1\n\n"
+             b"\tcolumn a\n\t\tdataType: string\n\n"
+             b"\tcolumn b\n\t\tdataType: int64\n")
+        b = (b"table t\r\n\tlineageTag: 1\r\n\r\n\tcolumn b\r\n"
+             b"\t\tdataType: int64\r\n\r\n\tcolumn a\r\n"
+             b"\t\tdataType: string\r\n\r\n\r\n\tmeasure m = 1\r\n")
+        path = "definition/tables/t.tmdl"
+        self.assertEqual(pbi.normalize(path, a, srv),
+                         pbi.normalize(path, b, srv))
+        c = a.replace(b"int64", b"double")
+        self.assertNotEqual(pbi.normalize(path, a, srv),
+                            pbi.normalize(path, c, srv))
+        # Outside tables the order still counts.
+        self.assertNotEqual(pbi.normalize("definition/model.tmdl", a, srv),
+                            pbi.normalize("definition/model.tmdl", b, srv))
+
     def test_json_and_text_noise(self) -> None:
         srv = rm.SERVER_RE
         a = pbi.normalize("pages.json",

@@ -216,6 +216,14 @@ button.pill:hover { border-color: var(--faint); }
 .ibtn:hover { color: var(--text); border-color: var(--faint); }
 .ibtn.hl { color: #fff; background: var(--chg); border-color: var(--chg); }
 .ibtn.hl:hover { color: #fff; filter: brightness(1.08); }
+.pchk { list-style: none; margin: 8px 0; padding: 0; }
+.pchk li { display: flex; gap: 10px; padding: 6px 2px; border-bottom: 1px solid rgba(128,128,128,.2); }
+.pchk .ic { width: 18px; flex: none; text-align: center; font-weight: 700; }
+.pchk .l-ok .ic { color: var(--ok); } .pchk .l-warn .ic { color: var(--old); } .pchk .l-error .ic { color: var(--bad); } .pchk .l-info .ic { opacity: .6; }
+.pchk .l-error b { color: var(--bad); }
+.pchk .hint, .prstate .hint { opacity: .7; font-size: 12px; }
+.prstate { margin: 10px 0 4px; padding: 8px 10px; border-radius: 6px; background: rgba(128,128,128,.14); border-left: 3px solid rgba(128,128,128,.5); }
+.prstate.ok { background: rgba(46,160,90,.14); border-left-color: var(--ok); } .prstate.bad { background: rgba(220,60,60,.14); border-left-color: var(--bad); }
 .ibtn.go { color: #fff; background: var(--go); border-color: var(--go); }
 .prodline { font-size: 12px; margin-top: 7px; padding-top: 7px; border-top: 1px dashed var(--line); color: var(--muted); }
 .prodline b { color: var(--text); }
@@ -606,6 +614,10 @@ const ERR = {
   pwd_bad_connection: "Это подключение нельзя поменять через API (не шлюз YK-10) — обновите список подключений.",
   pwd_refresh_skipped: "Пропущено: смена пароля не прошла.",
   pwd_skipped_rejected: p => `Не записан: шлюз не принял этот пароль в «${p.connection || ""}», в остальные подключения он не записывается. Проверьте логин и пароль и запустите смену заново.`,
+  prod_refresh_not_prod: p => `${p.env} — не прод: эта кнопка только для рабочих моделей.`,
+  prod_refresh_pick: p => `В Service несколько моделей с таким именем (${(p.candidates || []).join(", ")}) — выберите нужную кружком в ячейке.`,
+  prod_refresh_no_model: "Модель этого отчёта в Service не найдена — выберите её кружком в ячейке или обновите список в окне «Подключения».",
+  prod_refresh_running: "Обновление этой модели уже идёт.",
   pbi_queue_gone: "Это обновление уже запущено очередью (или убрано из неё).",
   pbi_no_gateway_key: "Service не отдал ключ шлюза — нужны права администратора шлюза.",
   pbi_no_workspace: p => `У среды ${p.env || ""} не указана рабочая область Power BI (Настройки).`,
@@ -813,6 +825,7 @@ function cell(r, e) {
     <div class="pills">${pills}</div>
     <div class="tools">${fixBtn}${copyBtn}
       <button class="ibtn" data-act="openfolder" data-r="${esc(r.id)}" data-e="${e.code}" title="Открыть папку">${ICON.folder}</button>
+      ${prodRefBtn(r, e)}
       ${e.prod ? "" : `<button class="ibtn" data-act="openreport" data-r="${esc(r.id)}" data-e="${e.code}" title="Открыть в Power BI Desktop">${ICON.open}</button>`}
     </div>${prod}${svcLine(r, e, i)}</div>`;
 }
@@ -1155,7 +1168,7 @@ async function diffModal(r, e) {
       ${units.length ? `<button class="btn" id="dGet" title="Заменить содержимое папки копией из Service целиком">Скачать всё…</button>
       <button class="btn primary" id="dPick" disabled>Перенести отмеченное…</button>` : ""}</div>`, true);
   $("#dNo").onclick = closeModal;
-  if (!units.length) return;
+  if (!units.length) { load(); return; }
   const picked = () => [...document.querySelectorAll(".dpick:checked")].map(x => units[+x.dataset.n].id);
   const sync = () => { const n = picked().length; $("#dPick").disabled = !n; $("#dPick").textContent = n ? `Перенести отмеченное (${n})…` : "Перенести отмеченное…"; };
   document.querySelectorAll(".dpick").forEach(x => x.onchange = sync);
@@ -2115,6 +2128,74 @@ function refreshDot(r, e) {
   return `<button class="pbidot ${dot}" data-act="refdot" data-v="${esc(x.name)}" title="${esc(tip)}"></button>`;
 }
 
+function prodRefBtn(r, e) {
+  const x = (r.pbi_refresh || {})[e.code];
+  if (!e.prod || !x || !x.id) return "";
+  const run = modelState(x)[0] === "s-run";
+  return `<button class="ibtn" data-act="prodref" data-r="${esc(r.id)}" data-e="${esc(e.code)}" title="Проверить подключения модели «${esc(x.name)}» и обновить её данные в Service">${run ? "обновляется…" : "Обновить данные"}</button>`;
+}
+
+const PCHK_IC = { ok: "✓", warn: "!", error: "✕", info: "i" };
+function prodChecksHtml(checks) {
+  return `<ul class="pchk">${(checks || []).map(c => `<li class="l-${esc(c.level)}"><span class="ic">${PCHK_IC[c.level] || ""}</span>
+    <span class="grow"><b>${esc(c.what)}</b>${c.text ? " — " + esc(c.text) : ""}${c.hint ? `<div class="hint">Что сделать: ${esc(c.hint)}</div>` : ""}</span></li>`).join("")}</ul>`;
+}
+function minText(secs) { return secs ? `${Math.max(1, Math.round(secs / 60))} мин` : ""; }
+
+let PR_GEN = 0;
+async function prodRefreshModal(rid, env) {
+  const gen = ++PR_GEN;
+  const r = S.reports.find(x => x.id === rid) || { name: rid };
+  const x = (r.pbi_refresh || {})[env] || {};
+  const head = `<h3>Обновить данные — ${esc(r.name)} (${esc(env)})</h3>
+    <p class="lead">Модель в Service: <b>${esc(x.name || "")}</b> · «${esc(x.workspace || "")}». Сначала проверяю всё, что нужно для обновления.</p>`;
+  openModal(head + `<div class="prstate">Проверяю вход, модель, подключения шлюза и потоки данных…</div>`, true);
+  let res;
+  try { res = await api("pbi_prod_check", { report: rid, env }); }
+  catch (e) { return openModal(head + `<div class="prstate bad">${esc(errText(e))}</div><div class="foot"><span class="grow"></span><button class="btn" id="prClose">Закрыть</button></div>`, true), ($("#prClose").onclick = closeModal); }
+  const draw = (res, state) => {
+    const errs = (res.checks || []).filter(c => c.level === "error");
+    const warns = (res.checks || []).filter(c => c.level === "warn");
+    const sum = errs.length
+      ? `<div class="prstate bad">Обновлять нельзя: ${errs.length} ${plural(errs.length, "ошибка", "ошибки", "ошибок")} — см. «✕» ниже.${res.queue_ok ? " Можно поставить в очередь: она запустит обновление после окна restore." : ""}</div>`
+      : `<div class="prstate ok">Всё подключено${warns.length ? `, есть ${warns.length} ${plural(warns.length, "предупреждение", "предупреждения", "предупреждений")} (не мешают)` : ""}. ${res.usual ? "Обычно обновление длится ~" + minText(res.usual) + "." : ""}</div>`;
+    openModal(head + (state || sum) + prodChecksHtml(res.checks) + `
+      <div class="foot"><button class="btn" id="prAgain">Проверить ещё раз</button><span class="grow"></span>
+        <button class="btn" id="prClose">Закрыть</button>
+        ${!state && (res.ok || res.queue_ok) ? `<button class="btn" id="prQueue" title="Очередь запускает по одному и ждёт конца окна restore">В очередь</button>` : ""}
+        ${!state && res.ok ? `<button class="btn primary" id="prGo">Обновить сейчас</button>` : ""}</div>`, true);
+    $("#prClose").onclick = dismissModal;
+    $("#prAgain").onclick = () => prodRefreshModal(rid, env);
+    if ($("#prQueue")) $("#prQueue").onclick = () => start(true);
+    if ($("#prGo")) $("#prGo").onclick = () => start(false);
+  };
+  const start = async queue => {
+    draw(res, `<div class="prstate">${queue ? "Ставлю в очередь…" : "Проверяю ещё раз и запускаю…"}</div>`);
+    let out;
+    try { out = await api("pbi_prod_refresh", { report: rid, env, queue }); }
+    catch (e) { return draw(res, `<div class="prstate bad">Не запустилось: ${esc(errText(e))}${e.params && e.params.message ? " — " + esc(e.params.message) : ""}</div>`); }
+    res = Object.assign({}, res, out);
+    if (out.queued) { load(); return draw(res, `<div class="prstate ok">Поставлено в очередь${out.position ? `: ${out.position}-е` : ""}. Ход — в окне «Подключения» → «Очередь».</div>`); }
+    if (!out.started) return draw(res);
+    load();
+    follow(out.since, out.usual, 0);
+  };
+  const follow = async (since, usual, n) => {
+    const wait = `<div class="prstate">Запрос на обновление отправлен в Service. Жду, пока он покажет обновление… (${n * 10} с)</div>`;
+    draw(res, wait);
+    let st;
+    try { st = await api("pbi_prod_refresh_state", { report: rid, env, since }); }
+    catch (e) { st = { phase: "waiting", err: errText(e) }; }
+    if (gen !== PR_GEN || !$("#prAgain")) return;
+    if (st.phase === "running") { load(); return draw(res, `<div class="prstate ok">✓ Обновление пошло: Service показывает его как идущее с ${esc(fmtDate(st.start))}.${usual ? " Обычно длится ~" + minText(usual) + "." : ""} Дальше за ним следит программа — итог будет в кружке ячейки.</div>`); }
+    if (st.phase === "done") { load(); return draw(res, `<div class="prstate ok">✓ Обновление уже завершилось успешно (${esc(fmtDate(st.end))}).</div>`); }
+    if (st.phase === "failed") { load(); return draw(res, `<div class="prstate bad">✕ Обновление запустилось, но сразу упало: ${esc(st.cause || st.status)}${st.todo ? `<br>Что сделать: ${esc(st.todo)}` : ""}${st.error ? `<div class="hint">${esc(st.error)}</div>` : ""}</div>`); }
+    if (n >= 18) return draw(res, `<div class="prstate bad">За 3 минуты Service так и не показал это обновление${st.err ? " (" + esc(st.err) + ")" : ""}. Программа продолжит следить ещё 10 минут — проверьте кружок ячейки или журнал обновлений модели в Service.</div>`);
+    setTimeout(() => follow(since, usual, n + 1), 10000);
+  };
+  draw(res);
+}
+
 function prodLine(r, e) {
   const items = r.prod || [];
   const done = [...items].reverse().find(t => t.confirmed);
@@ -2769,6 +2850,7 @@ const J = {
   code_pulled: d => `Код подтянут: ${esc((d.old || "").slice(0, 8))} → <b>${esc((d.new || "").slice(0, 8))}</b> (${esc(d.branch)})`,
   config_saved: d => `Сохранены настройки (${esc((d.envs || []).join(", "))})`,
   pbi_published: d => `Опубликована в Power BI <b>v${esc(d.version)}</b> → «${esc(d.workspace)}»${d.created ? " (создан новый отчёт)" : ""}${d.refresh === "requested" ? "; запущено обновление данных" : d.refresh === "queued" ? "; обновление данных поставлено в очередь" : ""}`,
+  pbi_prod_refresh: d => `Обновление данных прод-модели «${esc(d.name)}» (${esc(d.workspace)}) ${d.how === "queue" ? "поставлено в очередь" : "запущено вручную"}`,
   pbi_linked: d => d.new ? `Power BI: при публикации будет создан новый отчёт в «${esc(d.workspace)}»` : `Привязан к отчёту в Power BI «${esc(d.workspace)}»`,
   pbi_unlinked: () => "Отвязан от Power BI Service",
   pbi_connection_deleted: d => `Удалено подключение Power BI «${esc(d.name || "без имени")}» — ${esc(d.kind || "")} ${esc(d.path || "")}`,
@@ -3304,6 +3386,7 @@ document.addEventListener("click", async ev => {
     if (act === "nightly") return nightlyModal();
     if (act === "conns") { CONN.q = ""; CONN.kind = ""; CONN.onlyBad = false; CONN.tab = "fix"; return connModal(); }
     if (act === "pickmodel") return pickModelModal(r, e);
+    if (act === "prodref") return prodRefreshModal(r, e);
     if (act === "refdot") { CONN.tab = "models"; CONN.q = v || ""; CONN.kind = ""; CONN.onlyBad = false; return connModal(); }
     if (act === "pbimenu") return k ? jobModal(k, null) : pbiModal();
     if (act === "pbilink") return linkModal(r, e);

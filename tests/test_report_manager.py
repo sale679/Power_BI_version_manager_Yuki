@@ -761,3 +761,84 @@ class StateSpeedTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProdRefreshCheckTest(unittest.TestCase):
+    """Checks before a refresh of a production model."""
+
+    def run_checks(self, status_exc=None, hist=None, window=None,
+                   sources=None):
+        from unittest import mock
+        import pbi_service as pbi
+
+        class Fab:
+            def item_history(self, *a):
+                return hist or {"last": {"status": "Completed",
+                                         "end": "2026-12-11T06:00:00Z"},
+                                "n24": 2}
+
+            def item_sources(self, *a):
+                return sources if sources is not None else [
+                    {"type": "Sql", "path": "yk-11;user",
+                     "datasource_id": "d1", "gateway_id": "g1"}]
+
+            def datasource_status(self, gid, dsid):
+                if status_exc:
+                    raise pbi.PbiError("pbi_http", **status_exc)
+
+        class Auth:
+            def token(self, *a):
+                return "t"
+        m = {"id": "m1", "name": "M", "kind": "model", "workspace": "W",
+             "workspace_id": "w", "refreshable": True, "history": {}}
+        saved = rm.FAB, rm.AUTH
+        rm.FAB, rm.AUTH = Fab(), Auth()
+        rm._RUNNING.clear()
+        try:
+            with mock.patch.object(rm, "inventory_data",
+                                   return_value={"gateways": {"g1": "BI"},
+                                                 "connections": [],
+                                                 "models": []}), \
+                    mock.patch.object(rm, "_restore_window_end",
+                                      return_value=window):
+                return rm._prod_checks(m)
+        finally:
+            rm.FAB, rm.AUTH = saved
+
+    def levels(self, checks):
+        return [c["level"] for c in checks]
+
+    def test_all_fine(self):
+        checks = self.run_checks()
+        self.assertEqual(rm._blocking(checks), ([], False))
+
+    def test_wrong_password_blocks(self):
+        checks = self.run_checks(status_exc={
+            "status": 400,
+            "error_code": "DM_GWPipeline_Gateway_InvalidConnectionCredentials"})
+        errs, queue_ok = rm._blocking(checks)
+        self.assertEqual(len(errs), 1)
+        self.assertIn("логин", errs[0]["text"])
+        self.assertFalse(queue_ok)
+
+    def test_running_blocks(self):
+        checks = self.run_checks(hist={"last": {"status": "Unknown",
+                                                "start": "2026-12-11T06:00Z"}})
+        self.assertIn("уже обновляется",
+                      " ".join(c["text"] for c in rm._blocking(checks)[0]))
+
+    def test_restore_window_allows_queue(self):
+        errs, queue_ok = rm._blocking(self.run_checks(window="13:30"))
+        self.assertEqual(len(errs), 1)
+        self.assertTrue(queue_ok)
+
+    def test_daily_limit(self):
+        checks = self.run_checks(hist={"last": {"status": "Completed"},
+                                       "n24": 8})
+        self.assertTrue(rm._blocking(checks)[0])
+
+    def test_unbound_sql_source(self):
+        checks = self.run_checks(sources=[{"type": "Sql", "path": "x;y",
+                                           "datasource_id": "",
+                                           "gateway_id": ""}])
+        self.assertIn("шлюзу", rm._blocking(checks)[0][0]["text"])

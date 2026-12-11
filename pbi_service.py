@@ -30,7 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from ctypes import wintypes
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -928,6 +928,11 @@ def _history(rows: list[dict], exc_key: str) -> dict:
     out: dict = {"last": one(rows[0]) if rows else None, "last_ok": None,
                  "first": rows[-1].get("startTime") if rows else None,
                  "n": len(rows), "ok_secs": []}
+    # "n24": refreshes started in the last 24 hours - Pro allows 8 a day.
+    day_ago = datetime.now(timezone.utc) - timedelta(hours=24)
+    out["n24"] = sum(1 for row in rows
+                     if (_parse_time(row.get("startTime")) or day_ago)
+                     > day_ago)
     for row in rows:
         if str(row.get("status", "")).lower() not in ("completed",
                                                        "success"):
@@ -938,6 +943,17 @@ def _history(rows: list[dict], exc_key: str) -> dict:
         if secs is not None and len(out["ok_secs"]) < 5:
             out["ok_secs"].append(secs)
     return out
+
+
+def _parse_time(value: Any) -> Optional[datetime]:
+    """An ISO time of the refresh history (UTC when no zone), or None."""
+    if not value:
+        return None
+    try:
+        t = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
 def _duration(start: Any, end: Any) -> Optional[int]:
@@ -1003,6 +1019,22 @@ def report_pbir(model_id: str) -> bytes:
 NOISE_KEYS = ("activePageName", "$schema")
 # model.tmdl annotation listing the tools a model was edited with.
 _PROTOOLING_RE = re.compile(r"(?m)^annotation PBI_ProTooling = .*\n?")
+# Version of the content hash: stored with every hash, so that hashes
+# made by an older normalisation are not compared with new ones.
+# 2 - a model table compares its columns / measures / partitions
+# regardless of their order (Desktop and the service save them in a
+# different order).
+HASH_VERSION = 2
+_TABLE_PATH_RE = re.compile(r"(^|/)definition/tables/[^/]+\.tmdl$")
+
+
+def _canon_table(text: str) -> str:
+    """Table TMDL with its items in a fixed order: the order of columns,
+    measures and partitions in the file does not change the model."""
+    header, blocks = tmdl_split(text)
+    items = sorted("\n".join(_trim(b)) for k, b in blocks
+                   if not k.startswith("annotation PBI_ProTooling"))
+    return "\n\n".join(x for x in ["\n".join(_trim(header))] + items if x)
 
 
 def _canon_json(obj: Any) -> Any:
@@ -1032,6 +1064,9 @@ def normalize(path: str, data: bytes, server_re: re.Pattern) -> bytes:
             text = server_re.sub(r"\1<server>\3", text)
         if low.endswith("model.tmdl"):
             text = _PROTOOLING_RE.sub("", text)
+        if _TABLE_PATH_RE.search(low):
+            return _canon_table(text).encode("utf-8",
+                                             errors="surrogateescape")
         lines = [ln.rstrip() for ln in text.split("\n")]
         while lines and not lines[-1]:
             lines.pop()

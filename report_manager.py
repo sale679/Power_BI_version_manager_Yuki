@@ -2539,19 +2539,30 @@ def _service_info(reg: dict, rep: dict, instances: dict) -> dict:
     entries = reg["service"].get(rep["id"], {})
     for env in pbi_envs():
         entry = entries.get(env) or {}
+        check = entry.get("check") or {}
+        if check.get("hash") and check.get("hv") != pbi.HASH_VERSION:
+            # Made by an older comparison: "not checked" until the
+            # recheck at start-up (or "Сверить") replaces it.
+            check = {k: v for k, v in check.items()
+                     if k not in ("hash", "version", "diff")}
+        inst = instances.get(env)
+        name = entry.get("name")
+        if (name is None and not entry.get("report_id")
+                and _own_workspace(env) and inst and inst.get("exists")):
+            pbip = str(inst.get("pbip") or "")
+            name = pbip[:-len(".pbip")] if pbip.lower().endswith(
+                ".pbip") else rep["name"]
         info = {
             "linked": bool(entry.get("report_id")),
             "workspace": entry.get("workspace")
             or ENVS[env]["pbi_workspace"],
             "workspace_id": entry.get("workspace_id"),
             "report_id": entry.get("report_id"),
-            "name": entry.get("name"),
+            "name": name,
             "published": entry.get("published"),
-            "check": entry.get("check"),
+            "check": check or None,
             "local_same": None,
         }
-        inst = instances.get(env)
-        check = entry.get("check") or {}
         want = ENVS[env]["server"]
         server_ok = (not want or check.get("server") is None
                      or check.get("server") == want)
@@ -2754,8 +2765,15 @@ def _workspace(env: str, entry: Optional[dict] = None,
     return FAB.resolve_workspace(ENVS[env]["pbi_workspace"])
 
 
-def _check_one(rid: str, env: str, item: Optional[dict] = None) -> dict:
-    """Read the published definition and find which version it is."""
+def _check_one(rid: str, env: str, item: Optional[dict] = None,
+               defs: Optional[tuple[dict, dict]] = None,
+               same: bool = False) -> dict:
+    """Read the published definition and find which version it is.
+
+    defs - (model, report) files already read from the service. same -
+    the line diff found nothing between the service and the folder of
+    env: that folder counts as the published content.
+    """
     with LOCK:
         reg = load_registry()
         rep = find_report(reg, rid)
@@ -2767,10 +2785,18 @@ def _check_one(rid: str, env: str, item: Optional[dict] = None) -> dict:
     ws = entry["workspace_id"]
     if item is not None:
         item["step"] = "read"
-    model = FAB.get_definition(ws, "SemanticModel", entry["model_id"])
-    report = FAB.get_definition(ws, "Report", entry["report_id"])
+    if defs is None:
+        model = FAB.get_definition(ws, "SemanticModel", entry["model_id"])
+        report = FAB.get_definition(ws, "Report", entry["report_id"])
+    else:
+        model, report = defs
     remote = pbi.content_map(model, report, SERVER_RE)
     remote_hash = pbi.content_hash(remote)
+    if same and env in insts and ENVS.get(env, {}).get("root"):
+        try:
+            remote_hash = _local_content(env_root(env) / insts[env])[1]
+        except (OSError, pbi.PbiError):
+            pass
 
     # Which version is it: compare with every local copy of the report.
     # Each environment sharing the service report gets its own diff.
@@ -2793,7 +2819,8 @@ def _check_one(rid: str, env: str, item: Optional[dict] = None) -> dict:
         if chash != remote_hash:
             diffs[env2] = pbi.diff_maps(cmap, remote)
     pub = entry.get("published") or {}
-    if found is None and pub.get("hash") == remote_hash:
+    if (found is None and pub.get("hash") == remote_hash
+            and pub.get("hv") == pbi.HASH_VERSION):
         found = pub.get("version")
     refresh = None
     try:
@@ -2801,6 +2828,7 @@ def _check_one(rid: str, env: str, item: Optional[dict] = None) -> dict:
     except pbi.PbiError as exc:
         refresh = {"status": "unknown", "error": exc.code}
     check = {"date": now_iso(), "hash": remote_hash, "version": found,
+             "hv": pbi.HASH_VERSION,
              "server": pbi.read_param(model, SERVER_RE),
              "refresh": refresh, "error": None}
     with LOCK:
@@ -2837,6 +2865,12 @@ def act_pbi_diff(body: dict) -> dict:
     units = pbi.diff_units((model, report), remote, SERVER_RE)
     for unit in units:
         unit["label"] = pbi.unit_label(unit["item"])
+    if not units:
+        # Nothing to show: the stored "other content" is stale or noise.
+        try:
+            _check_one(rid, env, defs=remote, same=True)
+        except (AppError, pbi.PbiError) as exc:
+            log.warning("recheck after empty diff %s %s: %s", rid, env, exc)
     web = any(k.lower().endswith("model.tmdl")
               and b"WebModelingEdit" in v for k, v in remote[0].items())
     return {"units": units, "path": str(path),
@@ -2946,7 +2980,9 @@ def _publish_one(task: dict, item: dict) -> dict:
             raise AppError("source_not_versioned")
         entry = dict(_entry(reg, rid, env))
     item["step"] = "prepare"
-    if not entry.get("workspace_id"):
+    # An environment with its own workspace needs no link: an unlinked
+    # report is created there anew.
+    if not entry.get("workspace_id") and not _own_workspace(env):
         raise AppError("pbi_not_linked", report=rep["name"], env=env)
     _publish_guard(rid, env, entry)
     ws_id, ws_name = _workspace(env, entry)
@@ -2986,6 +3022,7 @@ def _publish_one(task: dict, item: dict) -> dict:
                   "name": name})
         e["published"] = {"version": ver["version"],
                           "hash": pbi.content_hash(cmap),
+                          "hv": pbi.HASH_VERSION,
                           "date": now_iso(), "seq": time.time(),
                           "user": AUTH.status()["user"],
                           "refresh": refreshed}
@@ -3169,6 +3206,13 @@ def act_pbi_unlink(body: dict) -> dict:
     return {}
 
 
+def _own_workspace(env: str) -> bool:
+    """A non-prod environment with a workspace in the settings: it
+    publishes only there (see _locked_ws), unlinked reports as new."""
+    e = ENVS.get(env) or {}
+    return bool(not e.get("prod") and e.get("pbi_workspace"))
+
+
 def _locked_ws(env: str) -> Optional[tuple[str, str]]:
     """A non-prod environment with a workspace in the settings publishes
     only into that workspace: (id, name), else None."""
@@ -3259,6 +3303,30 @@ def act_pbi_check(body: dict) -> dict:
         raise AppError("pbi_nothing_linked")
     AUTH.token()
     return _job_start("check", tasks, _check_task)
+
+
+def _recheck_stale() -> None:
+    """At start-up: check again the copies whose last check was made by
+    an older comparison (pbi.HASH_VERSION), so cards do not stay "not
+    checked". Only when signed in; failures are left to "Сверить"."""
+    time.sleep(20)
+    with LOCK:
+        reg = load_registry()
+        tasks = [{"report": rid, "env": env}
+                 for rid, envs in reg["service"].items()
+                 for env, x in envs.items()
+                 if env in pbi_envs() and x.get("report_id")
+                 and (x.get("check") or {}).get("hash")
+                 and (x.get("check") or {}).get("hv") != pbi.HASH_VERSION]
+    if not tasks:
+        return
+    try:
+        AUTH.token()
+        _job_start("check", tasks, _check_task)
+        log.info("recheck of %d copies after a comparison change",
+                 len(tasks))
+    except (AppError, pbi.PbiError) as exc:
+        log.warning("recheck at start-up skipped: %s", exc)
 
 
 def act_pbi_job(body: dict) -> dict:
@@ -4143,6 +4211,310 @@ def act_pbi_refresh(body: dict) -> dict:
         queue = list(REFRESH_QUEUE)
     return {"queued": added, "queue": queue, "running": sorted(_RUNNING),
             "window": _in_restore_window()}
+
+
+# ------------------------------------------- refresh of a production model
+#
+# The button «Обновить данные» in a production cell: first a live check
+# of everything the refresh needs (sign-in, the model, its gateway
+# connections, the dataflows it reads, the restore window, the daily
+# limit), then a start only when nothing blocks, then the page asks
+# pbi_prod_refresh_state until Service lists the refresh as running.
+
+# Source kinds that live on YK-11 / file shares: they need a gateway.
+NEEDS_GATEWAY = re.compile(r"^(Sql|File|Folder|Oracle|OleDb|Odbc|"
+                           r"AnalysisServices|Exchange)$", re.I)
+DAILY_LIMIT = 8
+
+
+def _prod_model(rid: str, env: str) -> dict:
+    """Inventory model of a report copy in a production environment."""
+    if env not in ENVS:
+        raise AppError("env_not_found", env=env)
+    if not ENVS[env].get("prod"):
+        raise AppError("prod_refresh_not_prod", env=env)
+    with LOCK:
+        reg = load_registry()
+        rep = find_report(reg, rid)
+        view = report_refresh(reg, rep).get(env) or {}
+    if view.get("candidates"):
+        raise AppError("prod_refresh_pick", candidates=view["candidates"])
+    if not view.get("id"):
+        raise AppError("prod_refresh_no_model")
+    m = {x["id"]: x for x in
+         (inventory_data() or {}).get("models", [])}.get(view["id"])
+    if m is None:
+        raise AppError("prod_refresh_no_model")
+    return dict(m, report_name=rep["name"])
+
+
+def _check(out: list, level: str, what: str, text: str = "",
+           hint: str = "", **extra: Any) -> None:
+    out.append(dict(extra, level=level, what=what, text=text, hint=hint))
+
+
+def _check_source(s: dict, gateways: dict) -> tuple:
+    """(level, text, hint) of one data source of the model, asked live."""
+    gid, dsid = s.get("gateway_id") or "", s.get("datasource_id") or ""
+    if not gid:
+        if NEEDS_GATEWAY.match(s.get("type") or ""):
+            return ("error", "не привязан к шлюзу",
+                    "Service: модель → Параметры → «Подключения шлюза и "
+                    "облака» → выберите подключение шлюза BI_conn")
+        return ("info", "облачный источник — проверяется только при "
+                "обновлении", "")
+    try:
+        FAB.datasource_status(gid, dsid)
+    except pbi.PbiError as exc:
+        p = exc.params
+        code = str(p.get("error_code") or exc.code)
+        if p.get("status") == 400 and cred_rejected(p):
+            return ("error", f"шлюз не принял логин / пароль ({code})",
+                    "окно «Подключения» → «Сменить пароль…»")
+        if p.get("status") == 400:
+            return ("error", f"шлюз не смог подключиться ({code}): "
+                    f"{str(p.get('message') or '')[:200]}",
+                    "проверьте, что шлюз на YK-10 запущен и сервер "
+                    "источника доступен")
+        if p.get("status") in (401, 403, 404):
+            if gid in gateways:
+                return ("warn", "нет прав проверить подключение "
+                        f"({p.get('status')})", "")
+            return ("warn", "подключение не через шлюз BI_conn — через API "
+                    "не проверить", "если обновление упадёт: Service → "
+                    "модель → Параметры → «Подключения шлюза и облака»")
+        return ("warn", f"не удалось проверить: {code}", "")
+    return ("ok", "подключается", "")
+
+
+def _prod_checks(m: dict) -> list:
+    """Live checks before a refresh of a production model."""
+    out: list = []
+    ws = _ws_of(m)
+    # 1. Sign-in to Power BI.
+    try:
+        AUTH.token("pbi")
+    except pbi.PbiError as exc:
+        _check(out, "error", "Вход в Power BI", _exc_text(exc),
+               "значок «Power BI» вверху → войти")
+        return out
+    _check(out, "ok", "Вход в Power BI", "выполнен")
+    if not m.get("refreshable", True):
+        _check(out, "error", "Модель", "Service не обновляет эту модель "
+               "(DirectQuery / live или нет данных для обновления)")
+        return out
+    # 2. The refresh history: running now, today's count.
+    try:
+        hist = FAB.item_history(ws, m["kind"], m["id"])
+    except pbi.PbiError as exc:
+        _check(out, "error", "Модель в Service",
+               f"не прочитана: {_exc_text(exc)}",
+               "нет доступа к рабочей области или модель удалена — "
+               "обновите список в окне «Подключения»")
+        return out
+    last = hist.get("last") or {}
+    st = str(last.get("status") or "").lower()
+    if st in ("unknown", "inprogress", "notstarted") or m["id"] in _RUNNING:
+        _check(out, "error", "Модель в Service", "уже обновляется"
+               + (f" (с {_local_hm(last.get('start'))})"
+                  if last.get("start") else ""),
+               "дождитесь окончания")
+    else:
+        prev = {"completed": "успешно", "failed": "с ошибкой",
+                "cancelled": "отменено", "disabled": "отключено"}.get(
+                    st, last.get("status") or "нет")
+        text = f"«{m['workspace']}» · {m['name']}; прошлое обновление " \
+               f"{prev}" + (f" {_local_hm(last.get('end'))}"
+                            if last.get("end") else "")
+        if st == "failed":
+            cause, todo = _fail_text(dict(m, history=hist))
+            _check(out, "warn", "Модель в Service", f"{text}: {cause}", todo)
+        else:
+            _check(out, "ok", "Модель в Service", text)
+    n24 = hist.get("n24")
+    if m["kind"] == "model" and n24 is not None:
+        if n24 >= DAILY_LIMIT:
+            _check(out, "error", "Лимит обновлений",
+                   f"за последние 24 ч уже {n24} обновлений — без Premium "
+                   f"больше {DAILY_LIMIT} в сутки Service не запустит",
+                   "дождитесь, пока самое раннее из них выйдет из 24 ч")
+        elif n24 >= DAILY_LIMIT - 2:
+            _check(out, "warn", "Лимит обновлений",
+                   f"за последние 24 ч уже {n24} из {DAILY_LIMIT} — "
+                   "обновления по расписанию тоже тратят лимит")
+    # 3. Data sources: the gateway tries each connection now.
+    try:
+        sources = FAB.item_sources(ws, m["kind"], m["id"])
+    except pbi.PbiError as exc:
+        sources = m.get("sources") or []
+        _check(out, "warn", "Источники", "список не прочитан из Service, "
+               f"проверяю по последнему обзору: {_exc_text(exc)}")
+    inv = inventory_data() or {}
+    gateways = inv.get("gateways") or {}
+    names = {c["id"]: c.get("name") or "" for c in inv.get("connections", [])}
+    seen = set()
+    for s in sources:
+        key = (s.get("gateway_id"), s.get("datasource_id"), s.get("path"))
+        if key in seen:
+            continue
+        seen.add(key)
+        level, text, hint = _check_source(s, gateways)
+        conn = names.get(s.get("datasource_id") or "") or ""
+        _check(out, level, "Источник " + (s.get("path") or s.get("type")
+                                          or "?"),
+               (f"«{conn}»: " if conn else "") + text, hint)
+    if not sources:
+        _check(out, "warn", "Источники", "Service не вернул ни одного "
+               "источника")
+    # 4. Dataflows the model reads: their data is what it loads.
+    flows = [x for x in inv.get("models", []) if x["kind"] == "dataflow"
+             and m["id"] in (x.get("read_by") or ())]
+    for f in flows:
+        try:
+            fh = FAB.item_history(_ws_of(f), "dataflow", f["id"])
+        except pbi.PbiError as exc:
+            fh = f.get("history") or {}
+            log.info("prod check, dataflow %s: %s", f["name"], exc)
+        fl = fh.get("last") or {}
+        fst = str(fl.get("status") or "").lower()
+        what = f"Поток данных «{f['workspace']}» · {f['name']}"
+        if fst in ("unknown", "inprogress", "notstarted"):
+            _check(out, "warn", what, "сейчас обновляется — модель возьмёт "
+                   "его прошлые данные", "лучше дождаться конца потока")
+        elif fst in ("failed", "error"):
+            _check(out, "warn", what, "последнее обновление с ошибкой — "
+                   "модель возьмёт данные на "
+                   + (_local_hm(fh.get("last_ok")) or "последний успех"),
+                   "сначала почините поток (окно «Подключения»)")
+        else:
+            _check(out, "ok", what, "обновлён "
+                   + (_local_hm(fl.get("end")) or ""))
+    # 5. Restore window of Yuki-BI: it kills the sessions on YK-11.
+    end = _restore_window_end()
+    if end:
+        _check(out, "error", "Окно восстановления Yuki-BI",
+               f"сейчас идёт (до {end}): SQL-запросы обновления будут "
+               "прерваны", "поставьте в очередь — она запустит после окна",
+               queue_ok=True)
+    else:
+        _check(out, "ok", "Окно восстановления Yuki-BI", "сейчас не идёт")
+    # 6. The queue: another refresh loading the gateway now.
+    with _QUEUE_LOCK:
+        busy = [x for x in _RUNNING - _NOT_WAITED if x != m["id"]]
+        queued = m["id"] in REFRESH_QUEUE
+    if busy:
+        others = ", ".join((_queued_model(x) or {}).get("name") or x
+                           for x in busy)
+        _check(out, "warn", "Очередь обновлений", f"сейчас идёт: {others} "
+               "— два обновления сразу грузят шлюз и YK-11")
+    if queued:
+        _check(out, "info", "Очередь обновлений", "модель стоит в очереди "
+               "— при запуске отсюда она из очереди уберётся")
+    return out
+
+
+def _exc_text(exc: Exception) -> str:
+    p = getattr(exc, "params", {}) or {}
+    return str(p.get("message") or p.get("error_code") or p.get("detail")
+               or getattr(exc, "code", "") or exc)
+
+
+def _local_hm(stamp_: Optional[str]) -> str:
+    t = _utc(stamp_ or "")
+    return t.astimezone().strftime("%d.%m %H:%M") if t else ""
+
+
+def _blocking(checks: list) -> tuple[list, bool]:
+    """Errors that forbid a start; whether all of them allow the queue."""
+    errs = [c for c in checks if c["level"] == "error"]
+    return errs, bool(errs) and all(c.get("queue_ok") for c in errs)
+
+
+def act_pbi_prod_check(body: dict) -> dict:
+    """What would stop a refresh of a production model: {"report", "env"}."""
+    m = _prod_model(str(body.get("report", "")), str(body.get("env", "")))
+    checks = _prod_checks(m)
+    errs, queue_ok = _blocking(checks)
+    return {"model": _model_view(m, ""), "checks": checks,
+            "ok": not errs, "queue_ok": queue_ok,
+            "usual": _usual_secs(m)}
+
+
+def _usual_secs(m: dict) -> Optional[int]:
+    secs = sorted((m.get("history") or {}).get("ok_secs") or [])
+    return secs[len(secs) // 2] if secs else None
+
+
+def act_pbi_prod_refresh(body: dict) -> dict:
+    """Refresh a production model now: {"report", "env", "queue": bool}.
+
+    The checks run again here - the start goes only when none of them is
+    an error. "queue": put it into the queue instead (allowed when the
+    only blockers are ones the queue waits out, the restore window).
+    """
+    rid, env = str(body.get("report", "")), str(body.get("env", ""))
+    m = _prod_model(rid, env)
+    checks = _prod_checks(m)
+    errs, queue_ok = _blocking(checks)
+    if body.get("queue"):
+        if errs and not queue_ok:
+            return {"started": False, "checks": checks, "ok": False,
+                    "queue_ok": False}
+        enqueue_refresh([m["id"]])
+        with LOCK:
+            reg = load_registry()
+            journal(reg, "pbi_prod_refresh", report=rid, env=env,
+                    name=m["name"], workspace=m["workspace"], how="queue")
+            save_registry(reg)
+        with _QUEUE_LOCK:
+            pos = REFRESH_QUEUE.index(m["id"]) + 1 \
+                if m["id"] in REFRESH_QUEUE else None
+        return {"started": False, "queued": True, "position": pos,
+                "checks": checks}
+    if errs:
+        return {"started": False, "checks": checks, "ok": False,
+                "queue_ok": queue_ok}
+    with _QUEUE_LOCK:
+        if m["id"] in _RUNNING:
+            raise AppError("prod_refresh_running")
+        if m["id"] in REFRESH_QUEUE:
+            REFRESH_QUEUE.remove(m["id"])
+            _save_queue()
+        _RUNNING.add(m["id"])
+    since = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    _start_refresh(m)
+    log.info("refresh of production model %s started by hand (%s %s)",
+             m["name"], rid, env)
+    with LOCK:
+        reg = load_registry()
+        journal(reg, "pbi_prod_refresh", report=rid, env=env,
+                name=m["name"], workspace=m["workspace"], how="now")
+        save_registry(reg)
+    return {"started": True, "id": m["id"], "since": since,
+            "checks": checks, "usual": _usual_secs(m)}
+
+
+def act_pbi_prod_refresh_state(body: dict) -> dict:
+    """Did the started refresh get going? {"report", "env", "since"}.
+
+    phase: waiting - Service does not list it yet; running; done;
+    failed (with the cause).
+    """
+    m = _prod_model(str(body.get("report", "")), str(body.get("env", "")))
+    since = _utc(str(body.get("since") or ""))
+    hist = FAB.item_history(_ws_of(m), m["kind"], m["id"])
+    last = hist.get("last") or {}
+    start = _utc(last.get("start") or "")
+    if since and (start is None or start < since - timedelta(minutes=2)):
+        return {"phase": "waiting"}
+    st = str(last.get("status") or "").lower()
+    if st in ("unknown", "inprogress", "notstarted", ""):
+        return {"phase": "running", "start": last.get("start")}
+    if st == "completed":
+        return {"phase": "done", "end": last.get("end")}
+    cause, todo = _fail_text(dict(m, history=hist))
+    return {"phase": "failed", "status": last.get("status"),
+            "error": last.get("error") or "", "cause": cause, "todo": todo}
 
 
 def act_pbi_set_password(body: dict) -> dict:
@@ -5681,6 +6053,9 @@ def act_pbi_usage(body: dict) -> dict:
 ACTIONS = {
     "tg_test": act_tg_test,
     "pbi_refresh": act_pbi_refresh,
+    "pbi_prod_check": act_pbi_prod_check,
+    "pbi_prod_refresh": act_pbi_prod_refresh,
+    "pbi_prod_refresh_state": act_pbi_prod_refresh_state,
     "pbi_queue_clear": act_pbi_queue_clear,
     "pbi_queue_move": act_pbi_queue_move,
     "pbi_queue_pause": act_pbi_queue_pause,
@@ -5869,6 +6244,7 @@ def main() -> None:
     except Exception:  # noqa: BLE001 - only a convenience
         log.exception("resume refresh watches")
     threading.Thread(target=_queue_worker, daemon=True).start()
+    threading.Thread(target=_recheck_stale, daemon=True).start()
     log.info("started %s on %s", __version__, url)
     if "--no-browser" not in sys.argv:
         webbrowser.open(url)
